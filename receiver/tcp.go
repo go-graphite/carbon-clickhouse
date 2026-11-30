@@ -28,7 +28,7 @@ func (rcv *TCP) Addr() net.Addr {
 }
 
 func (rcv *TCP) Stat(send func(metric string, value float64)) {
-	rcv.SendStat(send, "metricsReceived", "errors", "active", "futureDropped", "pastDropped", "tooLongDropped", "blacklistRegexDropped")
+	rcv.SendStat(send, "metricsReceived", "errors", "active", "futureDropped", "pastDropped", "tooLongDropped", "blacklistRegexDropped", "bufferExceededDropped")
 }
 
 func (rcv *TCP) HandleConnection(conn net.Conn) {
@@ -81,6 +81,31 @@ func (rcv *TCP) HandleConnection(conn net.Conn) {
 		}
 
 		chunkSize := bytes.LastIndexByte(buffer.Body[:buffer.Used], '\n') + 1
+
+		if chunkSize == 0 && buffer.Used == len(buffer.Body) {
+			atomic.AddUint64(&rcv.stat.bufferExceededDropped, 1)
+			logger.Warn("dropping message because it exceeds buffer size",
+				zap.Int("buffer_size", len(buffer.Body)),
+				zap.Int("message_size", buffer.Used))
+			// drain from connection until newline, keeping data after it
+			buffer.Used = 0
+			for {
+				n, err = conn.Read(buffer.Body[:])
+				if n > 0 {
+					buffer.Used += n
+					if idx := bytes.IndexByte(buffer.Body[:n], '\n'); idx >= 0 {
+						// skip the oversized line including \n, keep remainder
+						copy(buffer.Body[:], buffer.Body[idx+1:n])
+						buffer.Used = n - idx - 1
+						break
+					}
+				}
+				if err != nil {
+					break
+				}
+			}
+			chunkSize = bytes.LastIndexByte(buffer.Body[:buffer.Used], '\n') + 1
+		}
 
 		if chunkSize > 0 {
 			newBuffer := GetBuffer()
