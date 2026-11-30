@@ -84,9 +84,8 @@ func (rcv *TCP) HandleConnection(conn net.Conn) {
 
 		if chunkSize == 0 && buffer.Used == len(buffer.Body) {
 			atomic.AddUint64(&rcv.stat.bufferExceededDropped, 1)
-			logger.Warn("dropping message because it exceeds buffer size",
-				zap.Int("buffer_size", len(buffer.Body)),
-				zap.Int("message_size", buffer.Used))
+			logger.Warn("dropping metric because it exceeds buffer size",
+				zap.Int("buffer_size", len(buffer.Body)))
 			// drain from connection until newline, keeping data after it
 			buffer.Used = 0
 			for {
