@@ -75,7 +75,6 @@ func (rcv *TCP) HandleConnection(conn net.Conn) {
 			conn.SetReadDeadline(time.Now().Add(time.Duration(rcv.readTimeoutSeconds) * time.Second))
 		}
 		n, err = conn.Read(buffer.Body[buffer.Used:])
-		conn.SetDeadline(time.Time{})
 		buffer.Used += n
 		buffer.Time = uint32(time.Now().Unix())
 
