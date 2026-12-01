@@ -90,19 +90,18 @@ func (rcv *TCP) HandleConnection(conn net.Conn) {
 			logger.Warn("dropping metric because it exceeds buffer size",
 				zap.Int("buffer_size", len(buffer.Body)))
 			// drain from connection until newline, keeping data after it
-			buffer.Used = 0
 			for {
 				n, err = conn.Read(buffer.Body[:])
+				buffer.Used = n
 				if err != nil {
 					rcv.handleReadError(err, logger, buffer)
 					break
 				}
-				if n > 0 {
-					buffer.Used += n
-					if idx := bytes.IndexByte(buffer.Body[:n], '\n'); idx >= 0 {
+				if buffer.Used > 0 {
+					if idx := bytes.IndexByte(buffer.Body[:buffer.Used], '\n'); idx >= 0 {
 						// skip the oversized line including \n, keep remainder
-						copy(buffer.Body[:], buffer.Body[idx+1:n])
-						buffer.Used = n - idx - 1
+						copy(buffer.Body[:], buffer.Body[idx+1:buffer.Used])
+						buffer.Used = buffer.Used - idx - 1
 						break
 					}
 				}
