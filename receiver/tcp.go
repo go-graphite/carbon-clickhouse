@@ -31,6 +31,17 @@ func (rcv *TCP) Stat(send func(metric string, value float64)) {
 	rcv.SendStat(send, "metricsReceived", "errors", "active", "futureDropped", "pastDropped", "tooLongDropped", "blacklistRegexDropped", "bufferExceededDropped")
 }
 
+func (rcv *TCP) handleReadError(err error, logger *zap.Logger, buf *Buffer) {
+	if err == io.EOF {
+		if buf.Used > 0 {
+			logger.Warn("unfinished line", zap.String("line", string(buf.Body[:buf.Used])))
+		}
+	} else {
+		atomic.AddUint64(&rcv.stat.errors, 1)
+		logger.Error("read failed", zap.Error(err))
+	}
+}
+
 func (rcv *TCP) HandleConnection(conn net.Conn) {
 	atomic.AddInt64(&rcv.stat.active, 1)
 	defer atomic.AddInt64(&rcv.stat.active, -1)
@@ -69,14 +80,7 @@ func (rcv *TCP) HandleConnection(conn net.Conn) {
 		buffer.Time = uint32(time.Now().Unix())
 
 		if err != nil {
-			if err == io.EOF {
-				if buffer.Used > 0 {
-					logger.Warn("unfinished line", zap.String("line", string(buffer.Body[:buffer.Used])))
-				}
-			} else {
-				atomic.AddUint64(&rcv.stat.errors, 1)
-				logger.Error("read failed", zap.Error(err))
-			}
+			rcv.handleReadError(err, logger, buffer)
 			break
 		}
 
@@ -90,6 +94,11 @@ func (rcv *TCP) HandleConnection(conn net.Conn) {
 			buffer.Used = 0
 			for {
 				n, err = conn.Read(buffer.Body[:])
+				if err != nil {
+					atomic.AddUint64(&rcv.stat.errors, 1)
+					rcv.handleReadError(err, logger, buffer)
+					break
+				}
 				if n > 0 {
 					buffer.Used += n
 					if idx := bytes.IndexByte(buffer.Body[:n], '\n'); idx >= 0 {
@@ -99,9 +108,10 @@ func (rcv *TCP) HandleConnection(conn net.Conn) {
 						break
 					}
 				}
-				if err != nil {
-					break
-				}
+			}
+			if err != nil {
+				// error is handled before
+				break
 			}
 			chunkSize = bytes.LastIndexByte(buffer.Body[:buffer.Used], '\n') + 1
 		}
