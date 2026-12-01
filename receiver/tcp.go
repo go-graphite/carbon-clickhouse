@@ -94,7 +94,6 @@ func (rcv *TCP) HandleConnection(conn net.Conn) {
 			for {
 				n, err = conn.Read(buffer.Body[:])
 				if err != nil {
-					atomic.AddUint64(&rcv.stat.errors, 1)
 					rcv.handleReadError(err, logger, buffer)
 					break
 				}
