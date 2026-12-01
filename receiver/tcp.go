@@ -91,8 +91,7 @@ func (rcv *TCP) HandleConnection(conn net.Conn) {
 				zap.Int("buffer_size", len(buffer.Body)))
 			// drain from connection until newline, keeping data after it
 			for {
-				n, err = conn.Read(buffer.Body[:])
-				buffer.Used = n
+				buffer.Used, err = conn.Read(buffer.Body[:])
 				if err != nil {
 					rcv.handleReadError(err, logger, buffer)
 					break
