@@ -39,3 +39,19 @@ func (u *Size) UnmarshalText(text []byte) error {
 func (u *Size) Value() int64 {
 	return int64(*u)
 }
+
+// MarshalText writes the size in bytes, using k/m/g suffixes for round
+// numbers so it round-trips through UnmarshalText.
+func (u Size) MarshalText() ([]byte, error) {
+	v := u.Value()
+	switch {
+	case v >= 1<<30 && v%(1<<30) == 0:
+		return []byte(fmt.Sprintf("%dg", v>>30)), nil
+	case v >= 1<<20 && v%(1<<20) == 0:
+		return []byte(fmt.Sprintf("%dm", v>>20)), nil
+	case v >= 1<<10 && v%(1<<10) == 0:
+		return []byte(fmt.Sprintf("%dk", v>>10)), nil
+	default:
+		return []byte(strconv.FormatInt(v, 10)), nil
+	}
+}

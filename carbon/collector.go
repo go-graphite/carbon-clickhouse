@@ -105,6 +105,14 @@ func NewCollector(app *App) *Collector {
 		c.stats = append(c.stats, moduleCallback("telegraf_http_json", app.TelegrafHttpJson))
 	}
 
+	if app.Grpc != nil {
+		c.stats = append(c.stats, moduleCallback("grpc", app.Grpc))
+	}
+
+	if app.Budget != nil {
+		c.stats = append(c.stats, moduleCallback("spool", app.Budget))
+	}
+
 	for n, u := range app.Uploaders {
 		c.stats = append(c.stats, moduleCallback(fmt.Sprintf("upload.%s", n), u))
 	}

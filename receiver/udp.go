@@ -3,6 +3,7 @@ package receiver
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net"
 	"strings"
 	"sync/atomic"
@@ -28,7 +29,7 @@ func (rcv *UDP) Addr() net.Addr {
 
 func (rcv *UDP) Stat(send func(metric string, value float64)) {
 	rcv.SendStat(send, "metricsReceived", "errors", "incompleteReceived", "futureDropped", "pastDropped",
-		"tooLongDropped", "blacklistRegexDropped")
+		"tooLongDropped", "blacklistRegexDropped", "paused", "rejected")
 }
 
 func (rcv *UDP) receiveWorker(ctx context.Context) {
@@ -39,13 +40,35 @@ func (rcv *UDP) receiveWorker(ctx context.Context) {
 ReceiveLoop:
 	for {
 
+		// While the spool is full, read datagrams and drop them, counting
+		// the rejections. The short read deadline re-checks the gate even
+		// without incoming datagrams.
+		paused := !rcv.accepting()
+		atomic.StoreInt64(&rcv.stat.paused, boolToPaused(paused))
+		if paused {
+			rcv.conn.SetReadDeadline(time.Now().Add(gateCheckInterval))
+		} else {
+			rcv.conn.SetReadDeadline(time.Time{})
+		}
+
 		n, peer, err := rcv.conn.ReadFromUDP(buffer.Body[:])
 		if err != nil {
+			var netErr net.Error
+			if errors.As(err, &netErr) && netErr.Timeout() {
+				continue ReceiveLoop
+			}
 			if strings.Contains(err.Error(), "use of closed network connection") {
 				break ReceiveLoop
 			}
 			atomic.AddUint64(&rcv.stat.errors, 1)
 			rcv.logger.Error("ReadFromUDP failed", zap.Error(err), zap.String("peer", peer.String()))
+			continue ReceiveLoop
+		}
+
+		if paused || !rcv.accepting() {
+			if n > 0 {
+				atomic.AddUint64(&rcv.stat.rejected, 1)
+			}
 			continue ReceiveLoop
 		}
 

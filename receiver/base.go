@@ -2,6 +2,7 @@ package receiver
 
 import (
 	"fmt"
+	"net"
 	"net/http"
 	"regexp"
 	"sort"
@@ -29,6 +30,8 @@ type Base struct {
 		pastDropped           uint64 // atomic
 		tooLongDropped        uint64 // atomic
 		blacklistRegexDropped uint64 // atomic
+		paused                int64  // atomic, gauge: 1 while the admission gate is paused
+		rejected              uint64 // atomic, counter: connections/datagrams dropped at the gate
 	}
 	droppedList        [droppedListSize]string
 	droppedListNext    int
@@ -43,6 +46,12 @@ type Base struct {
 	logger             *zap.Logger
 	Tags               tags.TagConfig
 	concatCharacter    string
+
+	admission         Admission // pause/resume gate, nil means always accepting
+	gateMu            sync.Mutex
+	gateListener      *net.TCPListener // current TCP listener, nil while paused
+	boundListenerAddr net.Addr         // address of the first/last bound listener
+	conns             map[net.Conn]struct{}
 }
 
 // func NewBase(logger *zap.Logger, config tags.TagConfig) Base {
@@ -160,6 +169,10 @@ func (base *Base) SendStat(send func(metric string, value float64), fields ...st
 			sendUint64Counter(send, f, &base.stat.errors)
 		case "active":
 			sendInt64Gauge(send, f, &base.stat.active)
+		case "paused":
+			sendInt64Gauge(send, f, &base.stat.paused)
+		case "rejected":
+			sendUint64Counter(send, f, &base.stat.rejected)
 		}
 	}
 

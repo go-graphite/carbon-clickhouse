@@ -4,11 +4,14 @@ import (
 	"errors"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/net/context"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/reflection"
+	"google.golang.org/grpc/status"
 
 	"github.com/golang/protobuf/ptypes/empty"
 	pb "github.com/lomik/carbon-clickhouse/grpc"
@@ -32,7 +35,7 @@ func (g *GRPC) Addr() net.Addr {
 }
 
 func (g *GRPC) Stat(send func(metric string, value float64)) {
-	g.SendStat(send, "metricsReceived", "errors", "futureDropped", "pastDropped", "tooLongDropped", "blacklistRegexDropped")
+	g.SendStat(send, "metricsReceived", "errors", "futureDropped", "pastDropped", "tooLongDropped", "blacklistRegexDropped", "paused", "rejected")
 }
 
 // Listen bind port. Receive messages and send to out channel
@@ -58,6 +61,9 @@ func (g *GRPC) Listen(addr *net.TCPAddr) error {
 			defer s.Stop()
 
 			if err := s.Serve(tcpListener); err != nil {
+				if ctx.Err() != nil {
+					return // shutting down: the server was stopped on purpose
+				}
 				g.logger.Fatal("failed to serve", zap.Error(err))
 			}
 
@@ -70,6 +76,15 @@ func (g *GRPC) Listen(addr *net.TCPAddr) error {
 }
 
 func (g *GRPC) doStore(requestCtx context.Context, in *pb.Payload, confirmRequired bool) error {
+	// Consult the admission gate exactly once, at the very start of the
+	// request: in-flight requests complete, only new ones are rejected.
+	if !g.accepting() {
+		atomic.StoreInt64(&g.stat.paused, 1)
+		atomic.AddUint64(&g.stat.rejected, 1)
+		return status.Error(codes.Unavailable, "carbon-clickhouse spool full")
+	}
+	atomic.StoreInt64(&g.stat.paused, 0)
+
 	// validate
 	if in == nil {
 		return nil

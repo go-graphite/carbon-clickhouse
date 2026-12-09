@@ -139,6 +139,18 @@ metricsLoop:
 }
 
 func (rcv *TelegrafHttpJson) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// Consult the admission gate exactly once, at the very start of the
+	// request: in-flight requests complete, only new ones are rejected. The
+	// body is not read while paused.
+	if !rcv.accepting() {
+		atomic.StoreInt64(&rcv.stat.paused, 1)
+		atomic.AddUint64(&rcv.stat.rejected, 1)
+		w.Header().Set("Retry-After", "30")
+		http.Error(w, "carbon-clickhouse spool full", http.StatusServiceUnavailable)
+		return
+	}
+	atomic.StoreInt64(&rcv.stat.paused, 0)
+
 	body, err := ioutil.ReadAll(r.Body)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -158,7 +170,7 @@ func (rcv *TelegrafHttpJson) Addr() net.Addr {
 }
 
 func (rcv *TelegrafHttpJson) Stat(send func(metric string, value float64)) {
-	rcv.SendStat(send, "samplesReceived", "errors", "futureDropped", "pastDropped", "tooLongDropped", "blacklistRegexDropped")
+	rcv.SendStat(send, "samplesReceived", "errors", "futureDropped", "pastDropped", "tooLongDropped", "blacklistRegexDropped", "paused", "rejected")
 }
 
 // Listen bind port. Receive messages and send to out channel
@@ -184,6 +196,9 @@ func (rcv *TelegrafHttpJson) Listen(addr *net.TCPAddr) error {
 
 		rcv.Go(func(ctx context.Context) {
 			if err := s.Serve(tcpListener); err != nil {
+				if ctx.Err() != nil {
+					return // shutting down: the listener was closed on purpose
+				}
 				rcv.logger.Fatal("failed to serve", zap.Error(err))
 			}
 
