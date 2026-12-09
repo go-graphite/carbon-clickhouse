@@ -50,6 +50,7 @@ type Base struct {
 	admission         Admission // pause/resume gate, nil means always accepting
 	gateMu            sync.Mutex
 	gateListener      *net.TCPListener // current TCP listener, nil while paused
+	gateListenerGen   uint64           // bumped by every setGateListener; lets watcher goroutines skip closing a listener the accept loop already replaced
 	boundListenerAddr net.Addr         // address of the first/last bound listener
 	conns             map[net.Conn]struct{}
 }

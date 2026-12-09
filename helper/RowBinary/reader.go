@@ -12,8 +12,13 @@ import (
 	"strings"
 	"time"
 
-	"github.com/pierrec/lz4"
+	"github.com/pierrec/lz4/v4"
 )
+
+// Lz4Extension is the file name suffix of LZ4-compressed spool chunks. It
+// replaces the lz4.Extension constant that does not exist in v4, and is the
+// single source of truth used by both the reader and the writer.
+const Lz4Extension = ".lz4"
 
 // Read all good records from unfinished RowBinary file.
 type Reader struct {
@@ -205,7 +210,7 @@ func NewReader(filename string, reverse bool) (*Reader, error) {
 	}
 
 	var rdr io.Reader = fd
-	if strings.HasSuffix(filename, lz4.Extension) {
+	if strings.HasSuffix(filename, Lz4Extension) {
 		rdr = lz4.NewReader(fd)
 	}
 

@@ -10,7 +10,7 @@ import (
 	"github.com/lomik/carbon-clickhouse/helper/config"
 	"github.com/lomik/carbon-clickhouse/helper/tags"
 	"github.com/msaf1980/go-stringutils"
-	"github.com/pierrec/lz4"
+	"github.com/pierrec/lz4/v4"
 )
 
 type point struct {
@@ -451,9 +451,28 @@ func writeFile(points []point, compress config.CompAlgo, compLevel int) (string,
 	case config.CompAlgoNone:
 		wr = file
 	case config.CompAlgoLZ4:
+		// Local copy of the writer.lz4CompressionLevel clamp: 0 (and below)
+		// is lz4.Fast, 1..9 map to lz4.Level1..lz4.Level9, above 9 clamps.
+		// No Warn log needed in a test helper.
+		var levels = [...]lz4.CompressionLevel{
+			lz4.Level1, lz4.Level2, lz4.Level3, lz4.Level4, lz4.Level5,
+			lz4.Level6, lz4.Level7, lz4.Level8, lz4.Level9,
+		}
+		level := lz4.Fast
+		if compLevel > 0 {
+			if compLevel > 9 {
+				compLevel = 9
+			}
+			level = levels[compLevel-1]
+		}
 		lz4w := lz4.NewWriter(file)
-		lz4w.CompressionLevel = compLevel
-		lz4w.BlockMaxSize = 4 << 20
+		if err := lz4w.Apply(
+			lz4.BlockSizeOption(lz4.Block4Mb),
+			lz4.CompressionLevelOption(level),
+		); err != nil {
+			os.Remove(file.Name())
+			return "", err
+		}
 		wr = lz4w
 	}
 

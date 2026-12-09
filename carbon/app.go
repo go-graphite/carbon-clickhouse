@@ -303,6 +303,14 @@ func (app *App) Start() (err error) {
 		app.Budget,
 	)
 	app.Writer = writerRef
+
+	// Install the resync skip: Resync must not count the chunk the writer
+	// is filling (the writer's Add accounts it on rotation). The budget is
+	// already running, so SetInProgress is mutex-guarded; at this point the
+	// writer has not started, so no in-progress chunk exists yet and no
+	// window can be missed. The predicate must be installed before the
+	// writer starts producing files.
+	app.Budget.SetInProgress(app.Writer.IsInProgress)
 	/* WRITER create end */
 
 	// Start the writer first: its Start links pre-existing chunks
