@@ -145,13 +145,8 @@ Loop:
 
 	// On a parse error the pipeWriter is closed with it, so the INSERT
 	// request usually fails with the same error: the parse error wins (as
-	// today). The one exception: io.ErrClosedPipe together with a successful
-	// upload means the transport closed an exchange the server had already
-	// answered (200) before consuming the whole body; the server's verdict
-	// is authoritative, so the batch is not failed over a late pipe close.
-	// A real ClickHouse only answers 200 after reading the full body, so
-	// this cannot mask data loss there.
-	if parseErr != nil && !(errors.Is(parseErr, io.ErrClosedPipe) && uploadErr == nil) {
+	// today).
+	if parseErr != nil {
 		return survivors, n, parseErr
 	}
 	if uploadErr != nil {

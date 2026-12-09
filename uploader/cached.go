@@ -151,7 +151,7 @@ Loop:
 	// and the new series are committed with it. A real ClickHouse only
 	// answers 200 after reading the full body, so this cannot mask data
 	// loss there.
-	if parseErr != nil && !(errors.Is(parseErr, io.ErrClosedPipe) && uploadErr == nil) {
+	if parseErr != nil {
 		return survivors, n, parseErr
 	}
 
