@@ -1,6 +1,6 @@
 [Unit]
 Description=Graphite metrics receiver with ClickHouse as storage
-Documentation=https://github.com/lomik/carbon-clickhouse
+Documentation=https://github.com/bzed/carbon-clickhouse
 After=network.target
 
 [Service]
@@ -8,6 +8,7 @@ Type=simple
 PermissionsStartOnly=true
 ExecStart=/usr/bin/carbon-clickhouse -config /etc/carbon-clickhouse/carbon-clickhouse.conf
 Restart=on-failure
+LimitNOFILE=1048576
 KillMode=control-group
 
 [Install]
