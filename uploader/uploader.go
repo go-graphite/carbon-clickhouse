@@ -2,6 +2,7 @@ package uploader
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"time"
 
@@ -97,34 +98,9 @@ func ignoredOptions(c *Config) []string {
 		{"ignored-tagged-metrics", len(c.IgnoredTaggedMetrics) > 0, []string{"tagged"}},
 	}
 
-	var used []string
-	for _, o := range options {
-		if !o.set {
-			continue
-		}
-		for _, t := range o.types {
-			if t == c.Type {
-				used = append(used, o.name)
-				break
-			}
-		}
-	}
-
-	sort.Strings(used)
-
 	var ignored []string
 	for _, o := range options {
-		if !o.set {
-			continue
-		}
-		found := false
-		for _, name := range used {
-			if name == o.name {
-				found = true
-				break
-			}
-		}
-		if !found {
+		if o.set && !slices.Contains(o.types, c.Type) {
 			ignored = append(ignored, o.name)
 		}
 	}
