@@ -2,7 +2,6 @@ package RowBinary
 
 import (
 	"io"
-	"io/ioutil"
 	"testing"
 )
 
@@ -15,7 +14,7 @@ func BenchmarkReadFileDirect(b *testing.B) {
 		if err != nil {
 			b.Fatal(err)
 		}
-		n, err := io.Copy(ioutil.Discard, r)
+		n, err := io.Copy(io.Discard, r)
 		if err != nil || n != 20037 {
 			b.Fatal()
 		}
@@ -31,7 +30,7 @@ func BenchmarkReadFileReverse(b *testing.B) {
 		if err != nil {
 			b.Fatal(err)
 		}
-		n, err := io.Copy(ioutil.Discard, r)
+		n, err := io.Copy(io.Discard, r)
 		if err != nil || n != 20037 {
 			b.Fatal()
 		}

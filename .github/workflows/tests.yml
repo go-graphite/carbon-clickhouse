@@ -4,48 +4,44 @@ on:
   push:
     branches: [ master ]
   pull_request:
-    branches: [ master ]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
 
   tests:
-    env:
-      CGO_ENABLED: 0
     name: Test code
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         go:
-          - ^1.20
-          - ^1.21
-          - ^1
+          - oldstable
+          - stable
+    env:
+      CGO_ENABLED: 0
+      # secret is read into env here: secrets context is not allowed in job/step if:
+      PACKAGECLOUD_TOKEN: ${{ secrets.PACKAGECLOUD_TOKEN }}
     steps:
 
+    - name: Check out code
+      uses: actions/checkout@v7
+      with:
+        fetch-depth: 0
+
     - name: Set up Go
-      uses: actions/setup-go@v5
+      uses: actions/setup-go@v7
       with:
         go-version: ${{ matrix.go }}
-
-    - name: Check out code
-      uses: actions/checkout@v4
-
-    - name: Checkout to the latest tag
-      run: |
-        # Fetch all tags
-        git fetch --depth=1 --tags
-        # Get the latest tag
-        VERS=$(git tag -l | sort -Vr | head -n1)
-        # Fetch everything to the latest tag
-        git fetch --shallow-since=$(git log $VERS -1 --format=%at)
-      if: ${{ github.event_name == 'push' }} # only when built from master
+        cache: false # dependencies are vendored
 
     - name: Build project
       run: make
-
-    - name: Test
-      run: make test
-      env:
-        CGO_ENABLED: 1
 
     - name: Test
       run: make test
@@ -59,15 +55,10 @@ jobs:
       env:
         CGO_ENABLED: 1
 
-# Some tests are broen in GMT-5
-# --- FAIL: TestProm1UnpackFast (1.34s)
-#     prometheus_test.go:74: 
-#         	Error Trace:	prometheus_test.go:74
-#         	Error:      	Not equal: 
-#         	            	expected:
-#         	Test:       	TestProm1UnpackFast
-# FAIL
-# FAIL	github.com/lomik/carbon-clickhouse/receiver	2.515s
+# Some tests are broken in GMT-5
+# --- FAIL: TestProm1UnpackFast
+#     prometheus_test.go:74: Error: Not equal
+# FAIL	github.com/lomik/carbon-clickhouse/receiver
     # - name: Test (with GMT-5)
     #   run: |
     #     go clean -testcache
@@ -76,16 +67,17 @@ jobs:
     #     CGO_ENABLED: 1
 
     - name: Check packaging
+      if: matrix.go == 'stable' # nfpm itself requires the latest Go
       run: |
-        go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.40.0
+        go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.49.0
         make DEVEL=1 nfpm-deb nfpm-rpm
         make sum-files
 
     - name: Artifact
-      id: artifact
-      uses: actions/upload-artifact@v4
+      if: matrix.go == 'stable'
+      uses: actions/upload-artifact@v7
       with:
-        name: packages-${{ matrix.go }}
+        name: packages
         path: |
           *.deb
           *.rpm
@@ -93,28 +85,36 @@ jobs:
           md5sum
 
     - name: Push packages to the autobuilds repo
-      if: ${{ github.event_name == 'push' && matrix.go == '^1' }} # only when built from master with latest go
+      if: github.event_name == 'push' && matrix.go == 'stable' && env.PACKAGECLOUD_TOKEN != '' # only when built from master with stable go and the secret exists
       run: make DEVEL=1 packagecloud-autobuilds
-      env:
-        PACKAGECLOUD_TOKEN: ${{ secrets.PACKAGECLOUD_TOKEN }}
+
+  govulncheck:
+    name: govulncheck
+    runs-on: ubuntu-latest
+    steps:
+
+    - name: Check out code
+      uses: actions/checkout@v7
+
+    - name: govulncheck
+      uses: golang/govulncheck-action@v1
+      with:
+        go-version-input: stable
+        go-package: ./...
 
   integration_tests:
     name: Integration tests
     runs-on: ubuntu-latest
     steps:
 
-    - name: Set up Go
-      uses: actions/setup-go@v5
-      with:
-        go-version: ${{ matrix.go }}
-
     - name: Check out code
-      uses: actions/checkout@v4
+      uses: actions/checkout@v7
 
     - name: Set up Go
-      uses: actions/setup-go@v5
+      uses: actions/setup-go@v7
       with:
-        go-version: ^1
+        go-version: stable
+        cache: false # dependencies are vendored
 
     - name: Integration tests
       run: |

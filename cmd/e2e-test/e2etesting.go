@@ -4,7 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"fmt"
-	"io/ioutil"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -125,7 +125,7 @@ func verifyOut(ch *Clickhouse, verify Verify) []string {
 	}
 	defer resp.Body.Close()
 
-	body, err := ioutil.ReadAll(resp.Body)
+	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return []string{err.Error()}
 	}
@@ -349,7 +349,7 @@ func clickhouseStop(clickhouse *Clickhouse, logger *zap.Logger) (result bool) {
 }
 
 func loadConfig(config string, rootDir string) (*MainConfig, error) {
-	d, err := ioutil.ReadFile(config)
+	d, err := os.ReadFile(config)
 	if err != nil {
 		return nil, err
 	}
@@ -390,7 +390,9 @@ func runTest(cfg *MainConfig, clickhouse *Clickhouse, rootDir string, verbose, b
 				zap.String("sql", sql),
 				zap.String("out", out),
 			)
-			return
+			// count it as a failed run, otherwise a broken ClickHouse
+			// version silently reports success with 0 tests
+			return 1, 1
 		}
 	}
 	for _, inputType := range cfg.Test.InputTypes {

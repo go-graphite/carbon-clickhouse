@@ -2,7 +2,6 @@ package main
 
 import (
 	"fmt"
-	"io/ioutil"
 	"os"
 	"os/exec"
 	"path"
@@ -35,7 +34,7 @@ func (c *CarbonClickhouse) Start(clickhouseURL string, clickhouseTLSURL string) 
 	}
 
 	var err error
-	c.storeDir, err = ioutil.TempDir("", "carbon-clickhouse")
+	c.storeDir, err = os.MkdirTemp("", "carbon-clickhouse")
 	if err != nil {
 		return err
 	}

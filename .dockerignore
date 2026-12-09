@@ -1,0 +1,6 @@
+.git
+out
+*.deb
+*.rpm
+carbon-clickhouse
+e2e-test

@@ -92,11 +92,11 @@ input = [
 ]
 
 [[test.clickhouse]]
-version = "21.3"
+version = "25.8"
 dir = "tests/clickhouse/rollup"
 
 [[test.clickhouse]]
-version = "22.8"
+version = "26.8"
 dir = "tests/clickhouse/rollup"
 
 [[test.clickhouse]]

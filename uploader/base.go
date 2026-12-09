@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/ioutil"
 	"net/http"
 	"net/url"
 	"os"
@@ -72,7 +71,7 @@ func (u *Base) Stat(send func(metric string, value float64)) {
 func (u *Base) scanDir(ctx context.Context) {
 	var delay int64
 	now := time.Now().Unix()
-	flist, err := ioutil.ReadDir(u.path)
+	flist, err := os.ReadDir(u.path)
 	if err != nil {
 		u.logger.Error("ReadDir failed", zap.Error(err))
 		return
@@ -88,10 +87,12 @@ func (u *Base) scanDir(ctx context.Context) {
 		}
 
 		fileName := filepath.Join(u.path, f.Name())
-		stat, err := os.Lstat(fileName)
+		stat, err := f.Info()
 		if err != nil {
-			u.logger.Error("Lstat failed", zap.Error(err))
-			return
+			// the file can vanish between ReadDir and Info: skip it,
+			// the periodic rescan picks up whatever is left
+			u.logger.Error("Info failed", zap.Error(err))
+			continue
 		}
 		d := now - stat.ModTime().Unix()
 		if delay < d {
@@ -344,7 +345,7 @@ func (u *Base) ping(ctx context.Context) error {
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := ioutil.ReadAll(io.LimitReader(resp.Body, 4096))
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return fmt.Errorf("ping %s: unexpected response status %d: %s", target, resp.StatusCode, string(body))
 	}
 
@@ -412,7 +413,7 @@ func (u *Base) insertRowBinary(table string, data *io.PipeReader) error {
 	}
 	defer resp.Body.Close()
 
-	body, _ := ioutil.ReadAll(resp.Body)
+	body, _ := io.ReadAll(resp.Body)
 
 	if exceptionCode := resp.Header.Get("X-Clickhouse-Exception-Code"); exceptionCode != "" && exceptionCode != "0" {
 		return fmt.Errorf("clickhouse exception code %s, response status %d: %s", exceptionCode, resp.StatusCode, string(body))

@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"io/ioutil"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
@@ -15,8 +15,8 @@ import (
 )
 
 var ClickhouseContainerName = "clickhouse-server-gch-test"
-var ClickhouseOldImage = "yandex/clickhouse-server"
-var ClickhouseDefaultImage = "clickhouse/clickhouse-server"
+var ClickhouseOldImage = "docker.io/yandex/clickhouse-server"
+var ClickhouseDefaultImage = "docker.io/clickhouse/clickhouse-server"
 
 type Clickhouse struct {
 	Version    string `toml:"version"`
@@ -176,7 +176,7 @@ func (c *Clickhouse) Query(sql string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	msg, err := ioutil.ReadAll(resp.Body)
+	msg, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return "", err
 	}
