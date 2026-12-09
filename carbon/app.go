@@ -305,15 +305,18 @@ func (app *App) Start() (err error) {
 	app.Writer = writerRef
 	/* WRITER create end */
 
-	for _, uploader := range app.Uploaders {
-		uploader.Start()
-	}
-	/* UPLOADER end */
-
+	// Start the writer first: its Start links pre-existing chunks
+	// synchronously (LinkAll), so the uploaders' initial scan sees the
+	// whole backlog instead of waiting for the 30 s rescan.
 	if err := app.Writer.Start(); err != nil {
 		return err
 	}
 	/* WRITER start end */
+
+	for _, uploader := range app.Uploaders {
+		uploader.Start()
+	}
+	/* UPLOADER end */
 
 	/* RECEIVER start */
 	if conf.Tcp.Enabled {
