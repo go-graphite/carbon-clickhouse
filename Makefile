@@ -5,7 +5,7 @@ MODULE:=github.com/lomik/carbon-clickhouse
 GO ?= go
 export GOFLAGS +=  -mod=vendor
 export GO111MODULE := on
-TEMPDIR:=$(shell mktemp -d)
+GO_BUILD_FLAGS ?= -trimpath
 
 DEVEL ?= 0
 ifeq ($(DEVEL), 0)
@@ -27,7 +27,7 @@ clean:
 	rm -f sha256sum md5sum
 
 $(NAME): $(SRCS)
-	$(GO) build $(MODULE)
+	$(GO) build $(GO_BUILD_FLAGS) $(MODULE)
 
 e2e-test: $(NAME)
 	$(GO) build $(MODULE)/cmd/e2e-test
@@ -39,7 +39,7 @@ gox-build: out/$(NAME)-linux-amd64 out/$(NAME)-linux-arm64 out/root/etc/$(NAME)/
 
 ARCH = amd64 arm64
 out/$(NAME)-linux-%: out $(SRCS)
-	GOOS=linux GOARCH=$* $(GO) build -o $@ $(MODULE)
+	GOOS=linux GOARCH=$* $(GO) build $(GO_BUILD_FLAGS) -o $@ $(MODULE)
 
 out:
 	mkdir -p out
@@ -63,20 +63,18 @@ nfpm-build-%: nfpm.yaml
 RPM_VERSION:=$(subst -,_,$(VERSION))
 packagecloud-push-rpm: $(wildcard $(NAME)-$(RPM_VERSION)-1.*.rpm)
 	for pkg in $^; do
-		package_cloud push $(REPO)/el/7 $${pkg} || true
 		package_cloud push $(REPO)/el/8 $${pkg} || true
 		package_cloud push $(REPO)/el/9 $${pkg} || true
+		package_cloud push $(REPO)/el/10 $${pkg} || true
 	done
 
 .ONESHELL:
 packagecloud-push-deb: $(wildcard $(NAME)_$(VERSION)_*.deb)
 	for pkg in $^; do
-		package_cloud push $(REPO)/ubuntu/xenial   $${pkg} || true
-		package_cloud push $(REPO)/ubuntu/bionic   $${pkg} || true
-		package_cloud push $(REPO)/ubuntu/focal    $${pkg} || true
-		package_cloud push $(REPO)/debian/stretch  $${pkg} || true
-		package_cloud push $(REPO)/debian/buster   $${pkg} || true
-		package_cloud push $(REPO)/debian/bullseye $${pkg} || true
+		package_cloud push $(REPO)/ubuntu/jammy    $${pkg} || true
+		package_cloud push $(REPO)/ubuntu/noble    $${pkg} || true
+		package_cloud push $(REPO)/debian/bookworm $${pkg} || true
+		package_cloud push $(REPO)/debian/trixie   $${pkg} || true
 	done
 
 packagecloud-push:

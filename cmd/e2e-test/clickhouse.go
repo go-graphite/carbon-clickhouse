@@ -15,8 +15,8 @@ import (
 )
 
 var ClickhouseContainerName = "clickhouse-server-gch-test"
-var ClickhouseOldImage = "yandex/clickhouse-server"
-var ClickhouseDefaultImage = "clickhouse/clickhouse-server"
+var ClickhouseOldImage = "docker.io/yandex/clickhouse-server"
+var ClickhouseDefaultImage = "docker.io/clickhouse/clickhouse-server"
 
 type Clickhouse struct {
 	Version    string `toml:"version"`
