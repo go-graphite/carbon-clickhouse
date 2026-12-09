@@ -173,7 +173,7 @@ func (u *Index) parseFile(filename string, out io.Writer, newSeries map[string]b
 	// for this key. Runs for the point's own day AND, when due, for the
 	// pre-written next day: even when the own-day key is already cached,
 	// because exactly that series is the one that has tomorrow pre-written.
-	emit := func(key, nameStr string, name, reverseName []byte, days uint16) error {
+	emit := func(key, nameStr string, name []byte, days uint16) error {
 		if u.existsCache.Exists(key) {
 			return nil
 		}
@@ -182,6 +182,14 @@ func (u *Index) parseFile(filename string, out io.Writer, newSeries map[string]b
 		}
 		newSeries[stringutils.Clone(key)] = true
 		n++
+
+		// reverse only for series that are written, not for every cached point
+		if len(name) > len(indexBuf.reverseName) {
+			indexBuf.reverseName = make([]byte, len(name)*2)
+		}
+		reverseName := indexBuf.reverseName[:len(name)]
+		RowBinary.ReverseBytesTo(reverseName, name)
+
 		if err := u.parseName(name, reverseName, treeDate, days, version, u.config.DisableDailyIndex, indexBuf); err != nil {
 			u.logger.Warn("parse",
 				zap.String("metric", nameStr), zap.String("type", "index"), zap.String("name", filename), zap.Error(err),
@@ -221,16 +229,8 @@ func (u *Index) parseFile(filename string, out io.Writer, newSeries map[string]b
 		indexBuf.key.WriteString(hashFunc(nameStr))
 		key := indexBuf.key.String()
 
-		// the reverse name is shared by today's and the pre-written rows
-		l := len(name)
-		if l > len(indexBuf.reverseName) {
-			indexBuf.reverseName = make([]byte, len(name)*2)
-		}
-		reverseName := indexBuf.reverseName[:len(name)]
-		RowBinary.ReverseBytesTo(reverseName, name)
-
 		// the point's own day
-		if err := emit(key, nameStr, name, reverseName, days); err != nil {
+		if err := emit(key, nameStr, name, days); err != nil {
 			return n, err
 		}
 
@@ -244,7 +244,7 @@ func (u *Index) parseFile(filename string, out io.Writer, newSeries map[string]b
 				indexBuf.key.WriteUint(uint64(days)+1, 10)
 				indexBuf.key.WriteByte(':')
 				indexBuf.key.WriteString(hashFunc(nameStr))
-				if err := emit(indexBuf.key.String(), nameStr, name, reverseName, days+1); err != nil {
+				if err := emit(indexBuf.key.String(), nameStr, name, days+1); err != nil {
 					return n, err
 				}
 			}
