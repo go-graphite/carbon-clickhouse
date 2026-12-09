@@ -390,7 +390,9 @@ func runTest(cfg *MainConfig, clickhouse *Clickhouse, rootDir string, verbose, b
 				zap.String("sql", sql),
 				zap.String("out", out),
 			)
-			return
+			// count it as a failed run, otherwise a broken ClickHouse
+			// version silently reports success with 0 tests
+			return 1, 1
 		}
 	}
 	for _, inputType := range cfg.Test.InputTypes {

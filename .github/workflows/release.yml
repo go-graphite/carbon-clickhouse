@@ -46,11 +46,12 @@ jobs:
         make sum-files
 
     - name: Check version
+      env:
+        TAG_NAME: ${{ github.event.release.tag_name }}
       run: |
         version=$(./out/"${BINARY}"-linux-amd64 -version)
         echo "$version"
-        tag_name='${{ github.event.release.tag_name }}'
-        [ "v$version" = "$tag_name" ]
+        [ "v$version" = "$TAG_NAME" ]
 
     - name: Push packages to the stable repo
       if: env.PACKAGECLOUD_TOKEN != ''
