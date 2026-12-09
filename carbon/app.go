@@ -81,7 +81,7 @@ func (app *App) configure(exactConfig bool) error {
 		cfg.Common.MetricEndpoint = MetricEndpointLocal
 	}
 
-	if cfg.Common.MetricEndpoint != MetricEndpointLocal && cfg.Common.MetricEndpoint != MetricEndpointNone {
+	if cfg.Common.MetricEndpoint != MetricEndpointLocal {
 		u, err := url.Parse(cfg.Common.MetricEndpoint)
 
 		if err != nil {
@@ -448,9 +448,7 @@ func (app *App) Start() (err error) {
 	/* RECEIVER end */
 
 	/* COLLECTOR start */
-	// metric-endpoint = "none" turns internal metrics off completely:
-	// no collector, no stats collection.
-	if app.Config.Common.Enabled && app.Config.Common.MetricEndpoint != MetricEndpointNone {
+	if app.Config.Common.Enabled {
 		app.Collector = NewCollector(app)
 	}
 	/* COLLECTOR end */
