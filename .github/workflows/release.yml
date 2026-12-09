@@ -1,4 +1,4 @@
-name: Upload Packages to new release
+name: Release
 
 on:
   release:
@@ -10,58 +10,52 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  NFPM_VERSION: v2.49.1
 
 jobs:
   build:
-    name: Build
+    name: Build and attach packages
     runs-on: ubuntu-latest
     permissions:
       contents: write # upload release assets
     env:
-      BINARY: ${{ github.event.repository.name }}
       CGO_ENABLED: 0
-      # secret is read into env here: secrets context is not allowed in job/step if:
-      PACKAGECLOUD_TOKEN: ${{ secrets.PACKAGECLOUD_TOKEN }}
-
     steps:
-    - name: Checkout
-      uses: actions/checkout@v7
+      - uses: actions/checkout@v7
 
-    - name: Set up Go
-      uses: actions/setup-go@v7
-      with:
-        go-version: stable
-        cache: false # dependencies are vendored
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          cache: false # dependencies are vendored
 
-    - name: Test
-      run: make test
-      env:
-        CGO_ENABLED: 1
+      - name: Check version
+        env:
+          TAG_NAME: ${{ github.event.release.tag_name }}
+        run: |
+          version=$(grep 'const Version' carbon-clickhouse.go | cut -d'"' -f2)
+          echo "source version $version, tag $TAG_NAME"
+          [ "v$version" = "$TAG_NAME" ]
 
-    - name: Build packages
-      run: |
-        go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.49.0
-        make nfpm-deb nfpm-rpm
-        make sum-files
+      - name: Test
+        run: go test -race -count=1 ./...
+        env:
+          CGO_ENABLED: 1
 
-    - name: Check version
-      env:
-        TAG_NAME: ${{ github.event.release.tag_name }}
-      run: |
-        version=$(./out/"${BINARY}"-linux-amd64 -version)
-        echo "$version"
-        [ "v$version" = "$TAG_NAME" ]
+      - name: Build packages
+        run: |
+          go install "github.com/goreleaser/nfpm/v2/cmd/nfpm@${NFPM_VERSION}"
+          make nfpm-deb nfpm-rpm
+          make sum-files
+          ./out/carbon-clickhouse-linux-amd64 -version
 
-    - name: Push packages to the stable repo
-      if: env.PACKAGECLOUD_TOKEN != ''
-      run: make packagecloud-stable
-
-    - name: Upload release assets
-      uses: softprops/action-gh-release@v3
-      with:
-        files: |
-          *.deb
-          *.rpm
-          sha256sum
-          md5sum
+      - name: Upload release assets
+        uses: softprops/action-gh-release@v3
+        with:
+          fail_on_unmatched_files: true
+          files: |
+            *.deb
+            *.rpm
+            sha256sum
+            md5sum

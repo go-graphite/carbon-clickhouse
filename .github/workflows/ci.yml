@@ -1,0 +1,237 @@
+name: CI
+
+on:
+  push:
+    branches: [ master ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  NFPM_VERSION: v2.49.1
+
+jobs:
+
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          cache: false # dependencies are vendored
+
+      - name: Modules and vendor directory are consistent
+        run: |
+          go mod verify
+          go mod tidy -diff
+          go mod vendor
+          git diff --exit-code -- vendor go.mod go.sum
+
+      - name: golangci-lint
+        uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2.16.0
+
+  test:
+    name: Test (Go ${{ matrix.go }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        go: [ oldstable, stable ]
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ matrix.go }}
+          cache: false
+
+      - name: Build
+        run: make
+
+      - name: Test (race, coverage)
+        run: go test -race -count=1 -coverprofile=coverage.out -covermode=atomic ./...
+
+      - name: Coverage summary
+        if: matrix.go == 'stable'
+        run: |
+          {
+            echo '### Coverage'
+            echo '```'
+            go tool cover -func=coverage.out | tail -1
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  test-timezones:
+    # Dates are local midnight unless utc-date is set, so the date code and
+    # the tests must hold in any zone: far east/west of UTC, half-hour
+    # offsets, DST and historic transitions that skip or repeat midnight.
+    name: Test (TZ=${{ matrix.tz }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        tz:
+          - Etc/GMT+12
+          - Etc/GMT-14
+          - Pacific/Kiritimati
+          - America/St_Johns
+          - Europe/Berlin
+          - Asia/Kathmandu
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          cache: false
+
+      - name: Test
+        env:
+          TZ: ${{ matrix.tz }}
+        run: go test -race -count=1 ./...
+
+  integration:
+    name: Integration tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          cache: false
+
+      - name: Integration tests (ClickHouse in Docker)
+        run: |
+          make e2e-test
+          ./e2e-test -config tests -abort -rmi
+
+  govulncheck:
+    name: govulncheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: golang/govulncheck-action@v1
+        with:
+          go-version-input: stable
+          go-package: ./...
+
+  packages:
+    name: Build packages
+    runs-on: ubuntu-latest
+    env:
+      CGO_ENABLED: 0
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # DEVEL=1 versions come from git describe
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          cache: false
+
+      - name: Install nfpm
+        run: go install "github.com/goreleaser/nfpm/v2/cmd/nfpm@${NFPM_VERSION}"
+
+      - name: Build deb and rpm (amd64, arm64)
+        run: |
+          make DEVEL=1 nfpm-deb nfpm-rpm
+          make DEVEL=1 sum-files
+          ls -l ./*.deb ./*.rpm
+          cat sha256sum
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: packages
+          path: |
+            *.deb
+            *.rpm
+            sha256sum
+            md5sum
+          if-no-files-found: error
+
+  package-test:
+    name: Install on ${{ matrix.image }} (${{ matrix.arch }})
+    needs: packages
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { image: "debian:bookworm", kind: deb, arch: amd64, runner: ubuntu-latest }
+          - { image: "debian:trixie",   kind: deb, arch: amd64, runner: ubuntu-latest }
+          - { image: "ubuntu:jammy",    kind: deb, arch: amd64, runner: ubuntu-latest }
+          - { image: "ubuntu:noble",    kind: deb, arch: amd64, runner: ubuntu-latest }
+          - { image: "rockylinux:9",    kind: rpm, arch: amd64, runner: ubuntu-latest }
+          - { image: "almalinux:10",    kind: rpm, arch: amd64, runner: ubuntu-latest }
+          - { image: "debian:trixie",   kind: deb, arch: arm64, runner: ubuntu-24.04-arm }
+          - { image: "rockylinux:9",    kind: rpm, arch: arm64, runner: ubuntu-24.04-arm }
+    container: ${{ matrix.image }}
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: packages
+
+      - name: Select package
+        run: |
+          if [ "${{ matrix.kind }}" = deb ]; then
+            pkg=$(ls carbon-clickhouse_*_${{ matrix.arch }}.deb)
+          else
+            if [ "${{ matrix.arch }}" = amd64 ]; then rpmarch=x86_64; else rpmarch=aarch64; fi
+            pkg=$(ls carbon-clickhouse-*."$rpmarch".rpm)
+          fi
+          echo "PKG=./$pkg" >> "$GITHUB_ENV"
+
+      - name: Install
+        run: |
+          if [ "${{ matrix.kind }}" = deb ]; then
+            apt-get update -q
+            apt-get install -y -q "$PKG"
+          else
+            dnf install -y diffutils "$PKG"
+          fi
+
+      - name: Smoke test
+        run: |
+          set -x
+          carbon-clickhouse -version
+          test -f /usr/lib/systemd/system/carbon-clickhouse.service
+          test -f /etc/logrotate.d/carbon-clickhouse
+          test -f /usr/share/doc/carbon-clickhouse/LICENSE
+          carbon-clickhouse -check-config -config /etc/carbon-clickhouse/carbon-clickhouse.conf
+          # the shipped config is the default one
+          carbon-clickhouse -config-print-default | diff -u - /etc/carbon-clickhouse/carbon-clickhouse.conf
+
+      - name: Reinstall keeps a modified config
+        run: |
+          echo '# local change' >> /etc/carbon-clickhouse/carbon-clickhouse.conf
+          if [ "${{ matrix.kind }}" = deb ]; then
+            apt-get install -y -q --reinstall "$PKG"
+          else
+            dnf reinstall -y "$PKG"
+          fi
+          grep -q '# local change' /etc/carbon-clickhouse/carbon-clickhouse.conf
+
+      - name: Remove
+        run: |
+          if [ "${{ matrix.kind }}" = deb ]; then
+            apt-get remove -y -q carbon-clickhouse
+          else
+            dnf remove -y carbon-clickhouse
+          fi
+          if command -v carbon-clickhouse; then exit 1; fi
