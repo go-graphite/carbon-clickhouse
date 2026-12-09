@@ -235,8 +235,8 @@ func DefaultConfigTOML() ([]byte, error) {
 			MaxBytesPerInsert:        config.Size(256 << 20),
 			InsertDeduplicationToken: &dedupToken,
 		},
-		"graphite_tree": &uploader.Config{
-			Type: "tree",
+		"graphite_index": &uploader.Config{
+			Type: "index",
 			Timeout: &config.Duration{
 				Duration: time.Minute,
 			},
@@ -244,7 +244,7 @@ func DefaultConfigTOML() ([]byte, error) {
 				Duration: 12 * time.Hour,
 			},
 			Threads:                  1,
-			TableName:                "graphite_tree",
+			TableName:                "graphite_index",
 			URL:                      "http://localhost:8123/",
 			Date:                     "",
 			MaxFilesPerInsert:        100,

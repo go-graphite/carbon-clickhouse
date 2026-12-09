@@ -99,7 +99,7 @@ func TestConfigCompat(t *testing.T) {
 
 		// the default config carries the insert batching and dedup keys on
 		// both default uploaders
-		for _, name := range []string{"graphite", "graphite_tree"} {
+		for _, name := range []string{"graphite", "graphite_index"} {
 			require.Contains(t, cfg.Upload, name)
 			u := cfg.Upload[name]
 			assert.Equal(t, 100, u.MaxFilesPerInsert)
@@ -107,6 +107,12 @@ func TestConfigCompat(t *testing.T) {
 			require.NotNil(t, u.InsertDeduplicationToken)
 			assert.True(t, *u.InsertDeduplicationToken)
 		}
+		assert.NotContains(t, cfg.Upload, "graphite_tree")
+
+		idx := cfg.Upload["graphite_index"]
+		require.NotNil(t, idx)
+		assert.Equal(t, "index", idx.Type)
+		assert.Equal(t, "graphite_index", idx.TableName)
 	})
 
 	t.Run("ScalarShapes", func(t *testing.T) {
