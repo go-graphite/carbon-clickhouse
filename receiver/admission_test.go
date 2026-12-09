@@ -2,20 +2,27 @@ package receiver
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/golang/snappy"
+	pb "github.com/lomik/carbon-clickhouse/grpc"
 	"github.com/lomik/carbon-clickhouse/helper/RowBinary"
 	"github.com/lomik/carbon-clickhouse/helper/RowBinary/reader"
 	"github.com/lomik/carbon-clickhouse/helper/tags"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // fakeGate is an Admission backed by an atomic.Bool and a broadcast channel:
@@ -389,5 +396,252 @@ func TestAcceptBackoff(t *testing.T) {
 	}
 	if d := nextAcceptDelay(10 * time.Minute); d != time.Second {
 		t.Fatalf("nextAcceptDelay(10m) = %v, want 1s", d)
+	}
+}
+
+// bodyTracker is an io.Reader that records whether any Read call happened; it
+// guards the "request body is not read while paused" requirement.
+type bodyTracker struct {
+	read atomic.Bool
+}
+
+func (b *bodyTracker) Read([]byte) (int, error) {
+	b.read.Store(true)
+	return 0, errors.New("request body read")
+}
+
+// grpcPayload is a minimal valid gRPC store payload.
+func grpcPayload() *pb.Payload {
+	return &pb.Payload{
+		Metrics: []*pb.Metric{
+			{
+				Metric: "a.b",
+				Points: []*pb.Point{
+					{Timestamp: uint32(time.Now().Unix()), Value: 1.5},
+				},
+			},
+		},
+	}
+}
+
+func newGRPCForGate(t *testing.T, gate *fakeGate, writeChan chan *RowBinary.WriteBuffer) *GRPC {
+	t.Helper()
+	rcv, err := New("grpc://127.0.0.1:0", tags.DisabledTagConfig(),
+		ParseThreads(1),
+		WriteChan(writeChan),
+		WithAdmission(gate),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(rcv.Stop)
+	return rcv.(*GRPC)
+}
+
+func TestPrometheusPaused503(t *testing.T) {
+	writeChan := make(chan *RowBinary.WriteBuffer, 1)
+	gate := newFakeGate()
+
+	rcv, err := New("prometheus://127.0.0.1:0", tags.DisabledTagConfig(),
+		ParseThreads(1),
+		WriteChan(writeChan),
+		WithAdmission(gate),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rcv.Stop()
+
+	p := rcv.(*PrometheusRemoteWrite)
+
+	// Paused: 503 with Retry-After: 30, and the body must not be read.
+	gate.Pause()
+
+	tracker := &bodyTracker{}
+	w := httptest.NewRecorder()
+	p.ServeHTTP(w, httptest.NewRequest("POST", "/", tracker))
+
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("paused status: got %d, want 503", w.Code)
+	}
+	if v := w.Header().Get("Retry-After"); v != "30" {
+		t.Fatalf("Retry-After: got %q, want 30", v)
+	}
+	if tracker.read.Load() {
+		t.Fatal("request body was read while paused")
+	}
+	if v := statValue(t, rcv, "rejected"); v != 1 {
+		t.Fatalf("rejected: got %v, want 1", v)
+	}
+	if v := statValue(t, rcv, "paused"); v != 1 {
+		t.Fatalf("paused gauge: got %v, want 1", v)
+	}
+
+	// Resume: requests are served as before (empty snappy payload).
+	gate.Resume()
+
+	w = httptest.NewRecorder()
+	p.ServeHTTP(w, httptest.NewRequest("POST", "/", bytes.NewReader(snappy.Encode(nil, nil))))
+	if w.Code == http.StatusServiceUnavailable {
+		t.Fatal("status after resume: got 503, want normal processing")
+	}
+	if v := statValue(t, rcv, "paused"); v != 0 {
+		t.Fatalf("paused gauge after resume: got %v, want 0", v)
+	}
+}
+
+func TestTelegrafPaused503(t *testing.T) {
+	writeChan := make(chan *RowBinary.WriteBuffer, 1)
+	gate := newFakeGate()
+
+	rcv, err := New("telegraf+http+json://127.0.0.1:0", tags.DisabledTagConfig(),
+		ParseThreads(1),
+		WriteChan(writeChan),
+		WithAdmission(gate),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rcv.Stop()
+
+	tj := rcv.(*TelegrafHttpJson)
+
+	// Paused: 503 with Retry-After: 30, and the body must not be read.
+	gate.Pause()
+
+	tracker := &bodyTracker{}
+	w := httptest.NewRecorder()
+	tj.ServeHTTP(w, httptest.NewRequest("POST", "/", tracker))
+
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("paused status: got %d, want 503", w.Code)
+	}
+	if v := w.Header().Get("Retry-After"); v != "30" {
+		t.Fatalf("Retry-After: got %q, want 30", v)
+	}
+	if tracker.read.Load() {
+		t.Fatal("request body was read while paused")
+	}
+	if v := statValue(t, rcv, "rejected"); v != 1 {
+		t.Fatalf("rejected: got %v, want 1", v)
+	}
+	if v := statValue(t, rcv, "paused"); v != 1 {
+		t.Fatalf("paused gauge: got %v, want 1", v)
+	}
+
+	// Resume: requests are served as before (valid empty JSON payload).
+	gate.Resume()
+
+	w = httptest.NewRecorder()
+	tj.ServeHTTP(w, httptest.NewRequest("POST", "/", bytes.NewReader([]byte(`{"metrics":[]}`))))
+	if w.Code == http.StatusServiceUnavailable {
+		t.Fatal("status after resume: got 503, want normal processing")
+	}
+	if v := statValue(t, rcv, "paused"); v != 0 {
+		t.Fatalf("paused gauge after resume: got %v, want 0", v)
+	}
+}
+
+func TestGRPCPausedUnavailable(t *testing.T) {
+	writeChan := make(chan *RowBinary.WriteBuffer, 1)
+	gate := newFakeGate()
+
+	g := newGRPCForGate(t, gate, writeChan)
+
+	gate.Pause()
+
+	_, err := g.Store(context.Background(), grpcPayload())
+	if err == nil {
+		t.Fatal("Store while paused: got nil error, want Unavailable")
+	}
+	if code := status.Code(err); code != codes.Unavailable {
+		t.Fatalf("Store while paused: got code %v, want Unavailable", code)
+	}
+	if msg := status.Convert(err).Message(); msg != "carbon-clickhouse spool full" {
+		t.Fatalf("Store while paused: got message %q, want %q", msg, "carbon-clickhouse spool full")
+	}
+	if v := statValue(t, g, "rejected"); v != 1 {
+		t.Fatalf("rejected: got %v, want 1", v)
+	}
+	if v := statValue(t, g, "paused"); v != 1 {
+		t.Fatalf("paused gauge: got %v, want 1", v)
+	}
+	select {
+	case b := <-writeChan:
+		b.Release()
+		t.Fatal("paused Store must not queue a write buffer")
+	default:
+	}
+
+	// Resume: Store works again.
+	gate.Resume()
+
+	if _, err = g.Store(context.Background(), grpcPayload()); err != nil {
+		t.Fatalf("Store after resume: %v", err)
+	}
+	b := recvWriteBuffer(t, writeChan, 2*time.Second)
+	b.Release()
+}
+
+func TestGRPCInFlightCompletesAcrossPause(t *testing.T) {
+	writeChan := make(chan *RowBinary.WriteBuffer)
+	gate := newFakeGate()
+
+	g := newGRPCForGate(t, gate, writeChan)
+
+	// Reader goroutine plays the writer: it takes the buffer from writeChan,
+	// waits until the test paused the gate, then confirms it - so the
+	// StoreSync call is in flight across the pause.
+	delivered := make(chan *RowBinary.WriteBuffer, 1)
+	paused := make(chan struct{})
+	go func() {
+		b := <-writeChan
+		delivered <- b
+		<-paused
+		b.Confirm()
+	}()
+
+	errChan := make(chan error, 1)
+	go func() {
+		_, err := g.StoreSync(context.Background(), grpcPayload())
+		errChan <- err
+	}()
+
+	// Wait until the buffer is delivered: StoreSync has passed the gate check
+	// by then. Now pause the gate.
+	var b *RowBinary.WriteBuffer
+	select {
+	case b = <-delivered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timeout waiting for the in-flight buffer")
+	}
+
+	gate.Pause()
+	close(paused)
+
+	select {
+	case err := <-errChan:
+		if err != nil {
+			t.Fatalf("in-flight StoreSync across pause: got %v, want nil", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timeout waiting for the in-flight StoreSync to complete")
+	}
+	b.Release()
+
+	// A new request while still paused is rejected with Unavailable. The call
+	// runs in a goroutine because it must not block the test on failure.
+	rejected := make(chan error, 1)
+	go func() {
+		_, err := g.StoreSync(context.Background(), grpcPayload())
+		rejected <- err
+	}()
+	select {
+	case err := <-rejected:
+		if err == nil || status.Code(err) != codes.Unavailable {
+			t.Fatalf("StoreSync while paused: got %v, want Unavailable", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timeout: StoreSync while paused was not rejected")
 	}
 }
