@@ -147,16 +147,18 @@ func TestTCPLongLineThenEOF(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// The counter increment happens before the active-connections decrement,
-	// so one snapshot with both values proves the handler finished.
+	// Stat() resets counters on every call, so sum the drop counter over
+	// all snapshots; "active" is a gauge and shows when the handler is done.
 	stats := map[string]float64{}
+	var dropped float64
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		stats = map[string]float64{}
 		tcp.Stat(func(metric string, value float64) {
 			stats[metric] = value
 		})
-		if stats["bufferExceededDropped"] == 1 && stats["active"] == 0 {
+		dropped += stats["bufferExceededDropped"]
+		if dropped == 1 && stats["active"] == 0 {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -190,7 +192,7 @@ func TestTCPLongLineThenEOF(t *testing.T) {
 
 	b := recvWriteBuffer(t, writeChan, 2*time.Second)
 	verifyIndexUploaded(t, bytes.NewReader(b.Bytes()), []reader.Point{
-		{Path: "a.b", Value: 1.0, Timestamp: ts, Days: uint16(ts / 86400)},
+		{Path: "a.b", Value: 1.0, Timestamp: ts, Days: RowBinary.TimestampToDays(ts)},
 	}, 0, uint32(time.Now().Unix()))
 	b.Release()
 }
