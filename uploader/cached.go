@@ -23,11 +23,13 @@ type cached struct {
 	*Base
 	existsCache CMap // store known keys and don't load it to clickhouse tree
 	parser      func(filename string, out io.Writer, newSeries map[string]bool) (uint64, error)
-	expired     uint32 // atomic counter
+	now         func() time.Time // time source for pre-write decisions; overridden in tests
+	expired     uint32           // atomic counter
 }
 
 func newCached(base *Base) *cached {
 	u := &cached{Base: base}
+	u.now = time.Now
 	u.Base.handler = u.upload
 	u.existsCache = NewCMap()
 	u.query = fmt.Sprintf("%s (Date, Level, Path, Version)", u.config.TableName)

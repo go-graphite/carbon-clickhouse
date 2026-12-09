@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lomik/carbon-clickhouse/helper/RowBinary"
 	"github.com/lomik/carbon-clickhouse/helper/RowBinary/reader"
 	"github.com/lomik/carbon-clickhouse/helper/config"
 	"github.com/lomik/carbon-clickhouse/helper/escape"
@@ -772,4 +773,177 @@ func BenchmarkTaggedParseFileUncompressedParallel(b *testing.B) {
 	}
 
 	benchmarkTaggedParseFileParallel(b, &bm, points, wantPoints)
+}
+
+func TestTaggedPrewrite(t *testing.T) {
+	RowBinary.SetUTCDate()
+	t.Cleanup(RowBinary.SetDefaultDate)
+
+	suffix := "?app=carbon-clickhouse"
+	now := time.Unix(int64(prewriteNextBoundary(t))-1800, 0)
+	ts := uint32(now.Unix())
+	days := RowBinary.TimestampToDays(ts)
+
+	dueName, notDueName := findPrewriteTestNames(t, "prewrite", suffix)
+	if !prewriteDue(dueName, ts, days, time.Hour, now) {
+		t.Fatalf("sanity: %q is expected to be due for pre-write", dueName)
+	}
+	if prewriteDue(notDueName, ts, days, time.Hour, now) {
+		t.Fatalf("sanity: %q is expected NOT to be due for pre-write", notDueName)
+	}
+	dueBaseName := strings.TrimSuffix(dueName, suffix)
+	notDueBaseName := strings.TrimSuffix(notDueName, suffix)
+
+	points := []point{
+		{path: dueName, value: 1.0, time: ts, version: ts},
+		{path: dueName, value: 2.0, time: ts, version: ts}, // duplicate for tagged
+		{path: notDueName, value: 3.0, time: ts, version: ts},
+		// plain metric, skipped by the tagged uploader
+		{path: "carbon.agents.prewrite.metric", value: 4.0, time: ts, version: ts},
+	}
+
+	dueTags := []string{"__name__=" + dueBaseName, "app=carbon-clickhouse"}
+	notDueTags := []string{"__name__=" + notDueBaseName, "app=carbon-clickhouse"}
+
+	wantTaggedRecords := []taggedRecord{
+		// dueName: today's rows
+		{days: days, tag1: dueTags[0], path: dueName, tags: dueTags},
+		{days: days, tag1: "app=carbon-clickhouse", path: dueName, tags: dueTags},
+		// dueName: pre-written rows for tomorrow
+		{days: days + 1, tag1: dueTags[0], path: dueName, tags: dueTags},
+		{days: days + 1, tag1: "app=carbon-clickhouse", path: dueName, tags: dueTags},
+		// notDueName: today's rows only
+		{days: days, tag1: notDueTags[0], path: notDueName, tags: notDueTags},
+		{days: days, tag1: "app=carbon-clickhouse", path: notDueName, tags: notDueTags},
+	}
+	cacheMap := map[string]bool{
+		strconv.Itoa(int(days)) + ":" + dueName:    true,
+		strconv.Itoa(int(days+1)) + ":" + dueName:  true,
+		strconv.Itoa(int(days)) + ":" + notDueName: true,
+	}
+
+	filename, err := writeFile(points, config.CompAlgoNone, 0)
+	if err != nil {
+		t.Fatalf("writeFile() got error: %v", err)
+	}
+	defer os.Remove(filename)
+
+	cfg := &Config{
+		TableName:     "test",
+		DailyPrewrite: &config.Duration{Duration: time.Hour},
+	}
+	base := &Base{
+		queue:   make(chan string, 1024),
+		inQueue: make(map[string]bool),
+		logger:  zapwriter.Logger("upload"),
+		config:  cfg,
+	}
+	u := NewTagged(base)
+	u.now = func() time.Time { return now }
+
+	start := uint32(time.Now().Unix())
+	var out bytes.Buffer
+	newSeries := make(map[string]bool)
+	n, err := u.parseFile(filename, &out, newSeries)
+	end := uint32(time.Now().Unix())
+	if err != nil {
+		t.Fatalf("Tagged.parseFile() got error: %v", err)
+	}
+	if n != 3 {
+		t.Errorf("Tagged.parseFile() got %d, want %d", n, 3)
+	}
+
+	verifyTaggedPrewriteRecords(t, wantTaggedRecords, &out, start, end)
+
+	for v := range cacheMap {
+		if !newSeries[v] {
+			t.Errorf("Tagged.parseFile() got\n- map[%s]", v)
+		}
+	}
+	for v := range newSeries {
+		if _, exist := cacheMap[v]; !exist {
+			t.Errorf("Tagged.parseFile() got\n+ map[%s]", v)
+		}
+	}
+
+	t.Run("ownDayCachedStillPrewritesTomorrow", func(t *testing.T) {
+		u.existsCache.Clear()
+		// the series is already cached for today: only tomorrow's rows are due,
+		// and they must still be emitted
+		u.existsCache.Add(strconv.Itoa(int(days))+":"+dueName, 0)
+
+		var out bytes.Buffer
+		newSeries := make(map[string]bool)
+		n, err := u.parseFile(filename, &out, newSeries)
+		if err != nil {
+			t.Fatalf("Tagged.parseFile() got error: %v", err)
+		}
+		if n != 2 {
+			t.Errorf("Tagged.parseFile() got %d, want %d", n, 2)
+		}
+
+		wantTaggedRecords := []taggedRecord{
+			// dueName: pre-written rows for tomorrow
+			{days: days + 1, tag1: dueTags[0], path: dueName, tags: dueTags},
+			{days: days + 1, tag1: "app=carbon-clickhouse", path: dueName, tags: dueTags},
+			// notDueName: today's rows only
+			{days: days, tag1: notDueTags[0], path: notDueName, tags: notDueTags},
+			{days: days, tag1: "app=carbon-clickhouse", path: notDueName, tags: notDueTags},
+		}
+		verifyTaggedPrewriteRecords(t, wantTaggedRecords, &out, start, end)
+
+		wantNewSeries := map[string]bool{
+			strconv.Itoa(int(days+1)) + ":" + dueName:  true,
+			strconv.Itoa(int(days)) + ":" + notDueName: true,
+		}
+		for v := range wantNewSeries {
+			if !newSeries[v] {
+				t.Errorf("Tagged.parseFile() got\n- newSeries[%s]", v)
+			}
+		}
+		for v := range newSeries {
+			if _, exist := wantNewSeries[v]; !exist {
+				t.Errorf("Tagged.parseFile() got\n+ newSeries[%s]", v)
+			}
+		}
+	})
+}
+
+func verifyTaggedPrewriteRecords(t *testing.T, want []taggedRecord, b io.Reader, start, end uint32) {
+	t.Helper()
+
+	records := make([]taggedRecord, 0, len(want))
+	var rec taggedRecord
+	var err error
+	br := reader.NewReader(b)
+	for err = rec.Read(br); err == nil; err = rec.Read(br) {
+		records = append(records, rec)
+	}
+	if err != io.EOF {
+		t.Fatalf("taggedRecord.Read() got error: %v", err)
+	}
+
+	maxLen := tests.Max(len(want), len(records))
+	for i := 0; i < maxLen; i++ {
+		switch {
+		case i >= len(records):
+			t.Errorf("[%d]\n- %+v", i, want[i])
+		case i >= len(want):
+			t.Errorf("[%d]\n+ %+v", i, records[i])
+		default:
+			if want[i].days != records[i].days || want[i].path != records[i].path {
+				t.Errorf("[%d]\n- %+v\n+ %+v", i, want[i], records[i])
+				continue
+			}
+			if want[i].tag1 != records[i].tag1 {
+				t.Errorf("[%d].tag1 want '%s', got '%s'", i, want[i].tag1, records[i].tag1)
+			}
+			if !reflect.DeepEqual(want[i].tags, records[i].tags) {
+				t.Errorf("[%d].tags want %+v, got %+v", i, want[i].tags, records[i].tags)
+			}
+			if records[i].version < start || records[i].version > end {
+				t.Errorf("[%d].version want between %d and %d, got '%+v'", i, start, end, records[i])
+			}
+		}
+	}
 }

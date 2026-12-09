@@ -29,6 +29,7 @@ type Config struct {
 	IgnoredTaggedMetrics []string         `toml:"ignored-tagged-metrics"`     // for tagged table; create only `__name__` tag for these metrics and ignore others
 	Hash                 string           `toml:"hash"`                       // in index uploader store hash in memory instead of full metric
 	DisableDailyIndex    bool             `toml:"disable-daily-index"`        // do not calculate and upload daily index to ClickHouse
+	DailyPrewrite        *config.Duration `toml:"daily-prewrite"`             // for index, tagged tables: spread the next day's daily rows over this window before the day boundary; "0" disables
 	MaxFilesPerInsert    int              `toml:"max-files-per-insert"`       // max files combined into one INSERT; 1 disables batching (default 100)
 	MaxBytesPerInsert    config.Size      `toml:"max-bytes-per-insert"`       // max input spool bytes combined into one INSERT (default 256m)
 	// *bool because TOML cannot tell an absent key from an explicit false
@@ -62,6 +63,17 @@ func (cfg *Config) Parse() error {
 	if cfg.InsertDeduplicationToken == nil {
 		enabled := true
 		cfg.InsertDeduplicationToken = &enabled
+	}
+
+	// daily pre-write of the next day's daily rows, only meaningful for the
+	// index and tagged uploaders (their Date column changes daily); other
+	// uploaders must not get the default, so an explicit value elsewhere is
+	// reported by the ignored-option warning
+	if cfg.DailyPrewrite == nil && (cfg.Type == "index" || cfg.Type == "tagged") {
+		cfg.DailyPrewrite = &config.Duration{Duration: time.Hour}
+	}
+	if v := cfg.DailyPrewrite.Value(); v < 0 || v >= 24*time.Hour {
+		return fmt.Errorf("daily-prewrite must be >= 0 and < 24h, got %q", v)
 	}
 
 	var known bool

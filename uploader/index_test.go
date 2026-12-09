@@ -695,3 +695,387 @@ func TestIndexParseName_Overflow(t *testing.T) {
 	err := u.parseName(name, indexBuf.reverseName, treeDate, days, version, u.config.DisableDailyIndex, indexBuf)
 	assert.Equal(t, errBufOverflow, err)
 }
+
+func readIndexRecords(t *testing.T, b io.Reader) []indexRecord {
+	t.Helper()
+
+	records := make([]indexRecord, 0, 64)
+	var rec indexRecord
+	var err error
+	br := reader.NewReader(b)
+	for err = rec.Read(br); err == nil; err = rec.Read(br) {
+		records = append(records, rec)
+	}
+	if err != io.EOF {
+		t.Fatalf("indexRecord.Read() got error: %v", err)
+	}
+	return records
+}
+
+func verifyIndexRecords(t *testing.T, want, got []indexRecord, start, end uint32) {
+	t.Helper()
+
+	maxLen := tests.Max(len(want), len(got))
+	for i := 0; i < maxLen; i++ {
+		switch {
+		case i >= len(got):
+			t.Errorf("[%d]\n- %+v", i, want[i])
+		case i >= len(want):
+			t.Errorf("[%d]\n+ %+v", i, got[i])
+		default:
+			if errs := verifyIndexRecord(&want[i], &got[i], start, end); len(errs) > 0 {
+				t.Errorf("[%d] %+v\n%s", i, got[i], strings.Join(errs, "\n"))
+			}
+		}
+	}
+}
+
+// prewriteTestSetup writes a spool file with four points at timestamp ts:
+// dueName (twice, the second a duplicate), notDueName and a tagged metric
+// skipped by the index uploader. It returns the file name and an Index
+// uploader frozen at time `now`.
+func prewriteTestSetup(t *testing.T, now time.Time, mutate ...func(*Config)) (*Index, string, string, string) {
+	t.Helper()
+
+	ts := uint32(now.Unix())
+	dueName, notDueName := findPrewriteTestNames(t, "prewrite", "")
+
+	points := []point{
+		{path: dueName, value: 1.0, time: ts, version: ts},
+		{path: dueName, value: 2.0, time: ts, version: ts}, // duplicate for index
+		{path: notDueName, value: 3.0, time: ts, version: ts},
+		// tagged metric, skipped by the index uploader
+		{path: dueName + "?app=carbon-clickhouse", value: 4.0, time: ts, version: ts},
+	}
+
+	filename, err := writeFile(points, config.CompAlgoNone, 0)
+	if err != nil {
+		t.Fatalf("writeFile() got error: %v", err)
+	}
+	t.Cleanup(func() { os.Remove(filename) })
+
+	cfg := &Config{
+		TableName:     "test",
+		DailyPrewrite: &config.Duration{Duration: time.Hour},
+	}
+	for _, f := range mutate {
+		f(cfg)
+	}
+	base := &Base{
+		queue:   make(chan string, 1024),
+		inQueue: make(map[string]bool),
+		logger:  zapwriter.Logger("upload"),
+		config:  cfg,
+	}
+	u := NewIndex(base)
+	u.now = func() time.Time { return now }
+
+	return u, filename, dueName, notDueName
+}
+
+func TestIndexPrewrite(t *testing.T) {
+	RowBinary.SetUTCDate()
+	t.Cleanup(RowBinary.SetDefaultDate)
+
+	now := time.Unix(int64(prewriteNextBoundary(t))-1800, 0)
+	ts := uint32(now.Unix())
+	days := RowBinary.TimestampToDays(ts)
+
+	u, filename, dueName, notDueName := prewriteTestSetup(t, now)
+
+	if !prewriteDue(dueName, ts, days, time.Hour, now) {
+		t.Fatalf("sanity: %q is expected to be due for pre-write", dueName)
+	}
+	if prewriteDue(notDueName, ts, days, time.Hour, now) {
+		t.Fatalf("sanity: %q is expected NOT to be due for pre-write", notDueName)
+	}
+
+	revDue := string(RowBinary.ReverseBytes([]byte(dueName)))
+	revNotDue := string(RowBinary.ReverseBytes([]byte(notDueName)))
+
+	wantIndexRecords := []indexRecord{
+		// dueName: today's rows
+		{date: 42, level: TreeLevelOffset + 1, name: dueName},
+		{date: 42, level: ReverseTreeLevelOffset + 1, name: revDue},
+		{date: days, level: 1, name: dueName},
+		{date: days, level: ReverseLevelOffset + 1, name: revDue},
+		// dueName: pre-written rows for tomorrow
+		{date: 42, level: TreeLevelOffset + 1, name: dueName},
+		{date: 42, level: ReverseTreeLevelOffset + 1, name: revDue},
+		{date: days + 1, level: 1, name: dueName},
+		{date: days + 1, level: ReverseLevelOffset + 1, name: revDue},
+		// notDueName: today's rows only
+		{date: 42, level: TreeLevelOffset + 1, name: notDueName},
+		{date: 42, level: ReverseTreeLevelOffset + 1, name: revNotDue},
+		{date: days, level: 1, name: notDueName},
+		{date: days, level: ReverseLevelOffset + 1, name: revNotDue},
+	}
+	cacheMap := map[string]bool{
+		strconv.FormatUint(uint64(days), 10) + ":" + dueName:    true,
+		strconv.FormatUint(uint64(days+1), 10) + ":" + dueName:  true,
+		strconv.FormatUint(uint64(days), 10) + ":" + notDueName: true,
+	}
+
+	start := uint32(time.Now().Unix())
+	var out bytes.Buffer
+	newSeries := make(map[string]bool)
+	n, err := u.parseFile(filename, &out, newSeries)
+	end := uint32(time.Now().Unix())
+	if err != nil {
+		t.Fatalf("Index.parseFile() got error: %v", err)
+	}
+	if n != 3 {
+		t.Errorf("Index.parseFile() got %d, want %d", n, 3)
+	}
+	verifyIndexRecords(t, wantIndexRecords, readIndexRecords(t, &out), start, end)
+
+	for v := range cacheMap {
+		if !newSeries[v] {
+			t.Errorf("Index.parseFile() got\n- map[%s]", v)
+		}
+	}
+	for v := range newSeries {
+		if _, exist := cacheMap[v]; !exist {
+			t.Errorf("Index.parseFile() got\n+ map[%s]", v)
+		}
+	}
+
+	t.Run("allKeysCachedEmitsNothing", func(t *testing.T) {
+		for k := range cacheMap {
+			u.existsCache.Add(k, 0)
+		}
+		var out bytes.Buffer
+		newSeries := make(map[string]bool)
+		n, err := u.parseFile(filename, &out, newSeries)
+		if err != nil {
+			t.Fatalf("Index.parseFile() got error: %v", err)
+		}
+		if n != 0 {
+			t.Errorf("Index.parseFile() got %d, want 0", n)
+		}
+		if out.Len() != 0 {
+			t.Errorf("Index.parseFile() wrote %d bytes, want 0", out.Len())
+		}
+		if len(newSeries) != 0 {
+			t.Errorf("Index.parseFile() got newSeries %+v, want empty", newSeries)
+		}
+	})
+
+	t.Run("ownDayCachedStillPrewritesTomorrow", func(t *testing.T) {
+		u.existsCache.Clear()
+		// the series is already cached for today: only tomorrow's rows are due,
+		// and they must still be emitted
+		u.existsCache.Add(strconv.FormatUint(uint64(days), 10)+":"+dueName, 0)
+
+		start := uint32(time.Now().Unix())
+		var out bytes.Buffer
+		newSeries := make(map[string]bool)
+		n, err := u.parseFile(filename, &out, newSeries)
+		end := uint32(time.Now().Unix())
+		if err != nil {
+			t.Fatalf("Index.parseFile() got error: %v", err)
+		}
+		if n != 2 {
+			t.Errorf("Index.parseFile() got %d, want %d", n, 2)
+		}
+
+		wantIndexRecords := []indexRecord{
+			// dueName: pre-written rows for tomorrow
+			{date: 42, level: TreeLevelOffset + 1, name: dueName},
+			{date: 42, level: ReverseTreeLevelOffset + 1, name: revDue},
+			{date: days + 1, level: 1, name: dueName},
+			{date: days + 1, level: ReverseLevelOffset + 1, name: revDue},
+			// notDueName: today's rows
+			{date: 42, level: TreeLevelOffset + 1, name: notDueName},
+			{date: 42, level: ReverseTreeLevelOffset + 1, name: revNotDue},
+			{date: days, level: 1, name: notDueName},
+			{date: days, level: ReverseLevelOffset + 1, name: revNotDue},
+		}
+		verifyIndexRecords(t, wantIndexRecords, readIndexRecords(t, &out), start, end)
+	})
+
+	t.Run("DisableDailyIndex", func(t *testing.T) {
+		u2, filename2, dueName2, notDueName2 := prewriteTestSetup(t, now, func(cfg *Config) {
+			cfg.DisableDailyIndex = true
+		})
+
+		revDue := string(RowBinary.ReverseBytes([]byte(dueName2)))
+		revNotDue := string(RowBinary.ReverseBytes([]byte(notDueName2)))
+
+		wantIndexRecords := []indexRecord{
+			{date: 42, level: TreeLevelOffset + 1, name: dueName2},
+			{date: 42, level: ReverseTreeLevelOffset + 1, name: revDue},
+			{date: 42, level: TreeLevelOffset + 1, name: notDueName2},
+			{date: 42, level: ReverseTreeLevelOffset + 1, name: revNotDue},
+		}
+		cacheMap := map[string]bool{
+			"42:" + dueName2:    true,
+			"42:" + notDueName2: true,
+		}
+
+		start := uint32(time.Now().Unix())
+		var out bytes.Buffer
+		newSeries := make(map[string]bool)
+		n, err := u2.parseFile(filename2, &out, newSeries)
+		end := uint32(time.Now().Unix())
+		if err != nil {
+			t.Fatalf("Index.parseFile() got error: %v", err)
+		}
+		if n != 2 {
+			t.Errorf("Index.parseFile() got %d, want 2", n)
+		}
+		verifyIndexRecords(t, wantIndexRecords, readIndexRecords(t, &out), start, end)
+
+		for v := range cacheMap {
+			if !newSeries[v] {
+				t.Errorf("Index.parseFile() got\n- map[%s]", v)
+			}
+		}
+		for v := range newSeries {
+			if _, exist := cacheMap[v]; !exist {
+				t.Errorf("Index.parseFile() got\n+ map[%s]", v)
+			}
+		}
+	})
+}
+
+func TestIndexPrewriteWithHash(t *testing.T) {
+	RowBinary.SetUTCDate()
+	t.Cleanup(RowBinary.SetDefaultDate)
+
+	now := time.Unix(int64(prewriteNextBoundary(t))-1800, 0)
+	ts := uint32(now.Unix())
+	days := RowBinary.TimestampToDays(ts)
+
+	u, filename, dueName, notDueName := prewriteTestSetup(t, now, func(cfg *Config) {
+		cfg.Type = "index"
+		cfg.Hash = "city64"
+	})
+	// Parse sets hashFunc from Hash (and would default DailyPrewrite)
+	if err := u.config.Parse(); err != nil {
+		t.Fatalf("Config.Parse() got error: %v", err)
+	}
+	if u.config.hashFunc == nil {
+		t.Fatalf("Config.Parse() did not set hashFunc")
+	}
+
+	hashKey := func(d uint16, name string) string {
+		return strconv.FormatUint(uint64(d), 10) + ":" + cityHash64(name)
+	}
+
+	revDue := string(RowBinary.ReverseBytes([]byte(dueName)))
+	revNotDue := string(RowBinary.ReverseBytes([]byte(notDueName)))
+
+	wantIndexRecords := []indexRecord{
+		// the rows are the same as without hash: only the cache keys differ
+		{date: 42, level: TreeLevelOffset + 1, name: dueName},
+		{date: 42, level: ReverseTreeLevelOffset + 1, name: revDue},
+		{date: days, level: 1, name: dueName},
+		{date: days, level: ReverseLevelOffset + 1, name: revDue},
+		{date: 42, level: TreeLevelOffset + 1, name: dueName},
+		{date: 42, level: ReverseTreeLevelOffset + 1, name: revDue},
+		{date: days + 1, level: 1, name: dueName},
+		{date: days + 1, level: ReverseLevelOffset + 1, name: revDue},
+		{date: 42, level: TreeLevelOffset + 1, name: notDueName},
+		{date: 42, level: ReverseTreeLevelOffset + 1, name: revNotDue},
+		{date: days, level: 1, name: notDueName},
+		{date: days, level: ReverseLevelOffset + 1, name: revNotDue},
+	}
+	cacheMap := map[string]bool{
+		hashKey(days, dueName):    true,
+		hashKey(days+1, dueName):  true,
+		hashKey(days, notDueName): true,
+	}
+
+	start := uint32(time.Now().Unix())
+	var out bytes.Buffer
+	newSeries := make(map[string]bool)
+	n, err := u.parseFile(filename, &out, newSeries)
+	end := uint32(time.Now().Unix())
+	if err != nil {
+		t.Fatalf("Index.parseFile() got error: %v", err)
+	}
+	if n != 3 {
+		t.Errorf("Index.parseFile() got %d, want %d", n, 3)
+	}
+	verifyIndexRecords(t, wantIndexRecords, readIndexRecords(t, &out), start, end)
+
+	for v := range cacheMap {
+		if !newSeries[v] {
+			t.Errorf("Index.parseFile() got\n- map[%s]", v)
+		}
+	}
+	for v := range newSeries {
+		if _, exist := cacheMap[v]; !exist {
+			t.Errorf("Index.parseFile() got\n+ map[%s]", v)
+		}
+	}
+}
+
+func TestIndexPrewriteRetryReemits(t *testing.T) {
+	RowBinary.SetUTCDate()
+	t.Cleanup(RowBinary.SetDefaultDate)
+
+	now := time.Unix(int64(prewriteNextBoundary(t))-1800, 0)
+	ts := uint32(now.Unix())
+	days := RowBinary.TimestampToDays(ts)
+
+	u, filename, _, _ := prewriteTestSetup(t, now)
+
+	// two attempts with fresh newSeries and nothing merged into existsCache:
+	// a failed attempt commits nothing, so a retry emits everything again
+	var outA, outB bytes.Buffer
+	recordsA := make([]indexRecord, 0)
+	recordsB := make([]indexRecord, 0)
+	newSeriesA := make(map[string]bool)
+	newSeriesB := make(map[string]bool)
+
+	nA, err := u.parseFile(filename, &outA, newSeriesA)
+	if err != nil {
+		t.Fatalf("Index.parseFile() attempt A got error: %v", err)
+	}
+	nB, err := u.parseFile(filename, &outB, newSeriesB)
+	if err != nil {
+		t.Fatalf("Index.parseFile() attempt B got error: %v", err)
+	}
+	if nA != 3 || nB != 3 {
+		t.Errorf("Index.parseFile() got n = %d and %d, want 3 and 3", nA, nB)
+	}
+
+	recordsA = readIndexRecords(t, &outA)
+	recordsB = readIndexRecords(t, &outB)
+
+	// no duplicates: the day+1 rows appear exactly once per attempt
+	for i, rec := range recordsA {
+		if rec.date != recordsB[i].date || rec.level != recordsB[i].level || rec.name != recordsB[i].name {
+			t.Fatalf("[%d] attempt A %+v != attempt B %+v", i, rec, recordsB[i])
+		}
+	}
+	count := 0
+	for _, rec := range recordsA {
+		if rec.date == days+1 {
+			count++
+		}
+	}
+	if count != 2 {
+		t.Errorf("attempt A got %d rows for day %d, want 2", count, days+1)
+	}
+	count = 0
+	for _, rec := range recordsB {
+		if rec.date == days+1 {
+			count++
+		}
+	}
+	if count != 2 {
+		t.Errorf("attempt B got %d rows for day %d, want 2", count, days+1)
+	}
+
+	if len(newSeriesA) != len(newSeriesB) {
+		t.Fatalf("newSeries sizes differ: %d and %d", len(newSeriesA), len(newSeriesB))
+	}
+	for k := range newSeriesA {
+		if !newSeriesB[k] {
+			t.Errorf("newSeries got\n- map[%s]", k)
+		}
+	}
+}
