@@ -23,7 +23,18 @@ func (rcv *TCP) Addr() net.Addr {
 }
 
 func (rcv *TCP) Stat(send func(metric string, value float64)) {
-	rcv.SendStat(send, "metricsReceived", "errors", "active", "futureDropped", "pastDropped", "tooLongDropped", "blacklistRegexDropped", "paused", "rejected")
+	rcv.SendStat(send, "metricsReceived", "errors", "active", "futureDropped", "pastDropped", "tooLongDropped", "blacklistRegexDropped", "bufferExceededDropped", "paused", "rejected")
+}
+
+func (rcv *TCP) handleReadError(err error, logger *zap.Logger, buf *Buffer) {
+	if err == io.EOF {
+		if buf.Used > 0 {
+			logger.Warn("unfinished line", zap.String("line", string(buf.Body[:buf.Used])))
+		}
+	} else {
+		atomic.AddUint64(&rcv.stat.errors, 1)
+		logger.Error("read failed", zap.Error(err))
+	}
 }
 
 func (rcv *TCP) HandleConnection(conn net.Conn) {
@@ -59,23 +70,42 @@ func (rcv *TCP) HandleConnection(conn net.Conn) {
 			conn.SetReadDeadline(time.Now().Add(time.Duration(rcv.readTimeoutSeconds) * time.Second))
 		}
 		n, err = conn.Read(buffer.Body[buffer.Used:])
-		conn.SetDeadline(time.Time{})
 		buffer.Used += n
 		buffer.Time = uint32(time.Now().Unix())
 
 		if err != nil {
-			if err == io.EOF {
-				if buffer.Used > 0 {
-					logger.Warn("unfinished line", zap.String("line", string(buffer.Body[:buffer.Used])))
-				}
-			} else {
-				atomic.AddUint64(&rcv.stat.errors, 1)
-				logger.Error("read failed", zap.Error(err))
-			}
+			rcv.handleReadError(err, logger, buffer)
 			break
 		}
 
 		chunkSize := bytes.LastIndexByte(buffer.Body[:buffer.Used], '\n') + 1
+
+		if chunkSize == 0 && buffer.Used == len(buffer.Body) {
+			atomic.AddUint64(&rcv.stat.bufferExceededDropped, 1)
+			logger.Warn("dropping metric because it exceeds buffer size",
+				zap.Int("buffer_size", len(buffer.Body)))
+			// drain from connection until newline, keeping data after it
+			for {
+				buffer.Used, err = conn.Read(buffer.Body[:])
+				if err != nil {
+					rcv.handleReadError(err, logger, buffer)
+					break
+				}
+				if buffer.Used > 0 {
+					if idx := bytes.IndexByte(buffer.Body[:buffer.Used], '\n'); idx >= 0 {
+						// skip the oversized line including \n, keep remainder
+						copy(buffer.Body[:], buffer.Body[idx+1:buffer.Used])
+						buffer.Used = buffer.Used - idx - 1
+						break
+					}
+				}
+			}
+			if err != nil {
+				// error is handled before
+				break
+			}
+			chunkSize = bytes.LastIndexByte(buffer.Body[:buffer.Used], '\n') + 1
+		}
 
 		if chunkSize > 0 {
 			newBuffer := GetBuffer()

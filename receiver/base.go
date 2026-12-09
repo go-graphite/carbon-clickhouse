@@ -30,6 +30,7 @@ type Base struct {
 		pastDropped           uint64 // atomic
 		tooLongDropped        uint64 // atomic
 		blacklistRegexDropped uint64 // atomic
+		bufferExceededDropped uint64 // atomic
 		paused                int64  // atomic, gauge: 1 while the admission gate is paused
 		rejected              uint64 // atomic, counter: connections/datagrams dropped at the gate
 	}
@@ -166,6 +167,8 @@ func (base *Base) SendStat(send func(metric string, value float64), fields ...st
 			sendUint64Counter(send, f, &base.stat.tooLongDropped)
 		case "blacklistRegexDropped":
 			sendUint64Counter(send, f, &base.stat.blacklistRegexDropped)
+		case "bufferExceededDropped":
+			sendUint64Counter(send, f, &base.stat.bufferExceededDropped)
 		case "errors":
 			sendUint64Counter(send, f, &base.stat.errors)
 		case "active":
