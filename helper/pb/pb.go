@@ -5,8 +5,8 @@ import (
 	"math"
 )
 
-var ErrorTruncated = errors.New("Message truncated")
-var ErrorUnknownWireType = errors.New("Unknown wire type")
+var ErrorTruncated = errors.New("message truncated")
+var ErrorUnknownWireType = errors.New("unknown wire type")
 
 func WireType(p []byte) (byte, []byte, error) {
 	for i := 0; i < len(p); i++ {

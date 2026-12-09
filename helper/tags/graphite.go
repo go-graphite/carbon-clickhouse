@@ -319,9 +319,7 @@ func (cfg *TagConfig) toGraphiteTagged(s string) (string, error) {
 			}
 		}
 
-		if strings.HasSuffix(measurement, "_") {
-			measurement = measurement[:len(measurement)-1]
-		}
+		measurement = strings.TrimSuffix(measurement, "_")
 
 		for k, v := range tagMap {
 			tags += ";" + k + "=" + v

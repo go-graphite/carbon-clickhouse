@@ -62,9 +62,7 @@ func (rcv *UDP) receiveWorker(ctx context.Context) {
 		if n > 0 {
 			chunkSize := bytes.LastIndexByte(buffer.Body[:n], '\n') + 1
 
-			if chunkSize < n {
-				// @TODO: log and count incomplete with peer
-			}
+			// @TODO: log and count incomplete (chunkSize < n) with peer
 
 			if chunkSize > 0 {
 				buffer.Used = chunkSize

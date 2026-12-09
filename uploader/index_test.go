@@ -1033,8 +1033,7 @@ func TestIndexPrewriteRetryReemits(t *testing.T) {
 	// two attempts with fresh newSeries and nothing merged into existsCache:
 	// a failed attempt commits nothing, so a retry emits everything again
 	var outA, outB bytes.Buffer
-	recordsA := make([]indexRecord, 0)
-	recordsB := make([]indexRecord, 0)
+	var recordsA, recordsB []indexRecord
 	newSeriesA := make(map[string]bool)
 	newSeriesB := make(map[string]bool)
 

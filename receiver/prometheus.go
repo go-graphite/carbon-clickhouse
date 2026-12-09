@@ -18,8 +18,6 @@ import (
 	"github.com/lomik/carbon-clickhouse/helper/tags"
 )
 
-var nameLabel = []byte("\n\b__name__\x12")
-
 type PrometheusRemoteWrite struct {
 	Base
 	listener   *net.TCPListener

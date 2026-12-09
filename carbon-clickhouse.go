@@ -35,7 +35,7 @@ func httpServe(addr string) (func(), error) {
 		return nil, err
 	}
 
-	go http.Serve(listener, nil)
+	go func() { _ = http.Serve(listener, nil) }() // returns when the listener is closed
 	return func() { listener.Close() }, nil
 }
 
@@ -90,7 +90,9 @@ func main() {
 			log.Fatal(err)
 		}
 
-		io.Copy(os.Stdout, reader)
+		if _, err := io.Copy(os.Stdout, reader); err != nil {
+			log.Fatal(err)
+		}
 		return
 	}
 

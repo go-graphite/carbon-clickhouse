@@ -1,13 +1,13 @@
 package receiver
 
 import (
+	"context"
 	"errors"
 	"net"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"golang.org/x/net/context"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/reflection"
@@ -111,7 +111,7 @@ func (g *GRPC) doStore(requestCtx context.Context, in *pb.Payload, confirmRequir
 			return errors.New("name too long")
 		}
 
-		if m.Points == nil || len(m.Points) == 0 {
+		if len(m.Points) == 0 {
 			return errors.New("points is empty")
 		}
 

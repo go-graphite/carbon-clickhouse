@@ -35,7 +35,7 @@ func makeRequests(hosts int, plugins int, values int, hostStart int) []*pb.Paylo
 						value,
 					),
 					Points: []*pb.Point{
-						&pb.Point{
+						{
 							Timestamp: uint32(time.Now().Unix()),
 							Value:     r.NormFloat64(),
 						},

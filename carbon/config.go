@@ -29,10 +29,6 @@ type commonConfig struct {
 	BlacklistRegex string           `toml:"blacklist-regex"`
 }
 
-type clickhouseConfig struct {
-	Url string `toml:"url"`
-}
-
 type udpConfig struct {
 	Listen         string           `toml:"listen"`
 	Enabled        bool             `toml:"enabled"`
@@ -222,7 +218,7 @@ func DefaultConfigTOML() ([]byte, error) {
 	dedupToken := true
 
 	cfg.Upload = map[string]*uploader.Config{
-		"graphite": &uploader.Config{
+		"graphite": {
 			Type: "points",
 			Timeout: &config.Duration{
 				Duration: time.Minute,
@@ -234,7 +230,7 @@ func DefaultConfigTOML() ([]byte, error) {
 			MaxBytesPerInsert:        config.Size(256 << 20),
 			InsertDeduplicationToken: &dedupToken,
 		},
-		"graphite_index": &uploader.Config{
+		"graphite_index": {
 			Type: "index",
 			Timeout: &config.Duration{
 				Duration: time.Minute,
