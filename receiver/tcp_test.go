@@ -227,33 +227,33 @@ func TestTCP(t *testing.T) {
 			Path:      "carbon.agents.carbon-clickhouse.writer.writtenBytes",
 			Value:     1.0,
 			Timestamp: 1559465760,
-			Days:      18049,
+			Days:      RowBinary.TimestampToDays(1559465760),
 		},
 		{
 			Path:      "carbon.agents.carbon-clickhouse.writer.writtenBytes",
 			Value:     2.0,
 			Timestamp: 1559465800,
-			Days:      18049,
+			Days:      RowBinary.TimestampToDays(1559465760),
 		},
 		{
 			Path:      "carbon.agents.carbon-clickhouse.tcp.receiver.errors",
 			Value:     2.0,
 			Timestamp: 1559465800,
-			Days:      18049,
+			Days:      RowBinary.TimestampToDays(1559465760),
 		},
 		{
 			// next day
 			Path:      "carbon.agents.carbon-clickhouse.tcp.receiver.errors",
 			Value:     1.0,
 			Timestamp: 1662098177,
-			Days:      19237,
+			Days:      RowBinary.TimestampToDays(1662098177),
 		},
 		{
 			// tagged metric
 			Path:      "errors?app=carbon-clickhouse&scope=tcp",
 			Value:     1.0,
 			Timestamp: 1662098177,
-			Days:      19237,
+			Days:      RowBinary.TimestampToDays(1662098177),
 		},
 	}
 	for _, p := range points_part1 {
@@ -271,7 +271,7 @@ func TestTCP(t *testing.T) {
 		Path:      "nts.carbon-clickhouse.udp.receiver.errors",
 		Value:     2.0,
 		Timestamp: 1662098177,
-		Days:      19237,
+		Days:      RowBinary.TimestampToDays(1662098177),
 	}
 	pointToBuf(&sb, &points_part3)
 
@@ -280,33 +280,33 @@ func TestTCP(t *testing.T) {
 			Path:      "carbon.agents.carbon-clickhouse.writer.writtenBytes",
 			Value:     1.1,
 			Timestamp: 1559465761,
-			Days:      18049,
+			Days:      RowBinary.TimestampToDays(1559465760),
 		},
 		{
 			Path:      "carbon.agents.carbon-clickhouse.writer.writtenBytes",
 			Value:     2.1,
 			Timestamp: 1559465801,
-			Days:      18049,
+			Days:      RowBinary.TimestampToDays(1559465760),
 		},
 		{
 			Path:      "carbon.agents.carbon-clickhouse.tcp.receiver.errors",
 			Value:     2.1,
 			Timestamp: 1559465801,
-			Days:      18049,
+			Days:      RowBinary.TimestampToDays(1559465760),
 		},
 		{
 			// next day
 			Path:      "carbon.agents.carbon-clickhouse.tcp.receiver.errors",
 			Value:     1.1,
 			Timestamp: 1662098178,
-			Days:      19237,
+			Days:      RowBinary.TimestampToDays(1662098177),
 		},
 		{
 			// tagged metric
 			Path:      "errors?app=carbon-clickhouse&scope=tcp",
 			Value:     1.1,
 			Timestamp: 1662098178,
-			Days:      19237,
+			Days:      RowBinary.TimestampToDays(1662098177),
 		},
 	}
 	for _, p := range points_part4 {

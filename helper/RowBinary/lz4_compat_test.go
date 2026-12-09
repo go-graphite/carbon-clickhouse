@@ -52,6 +52,10 @@ func checkFixtureRecord(t *testing.T, i int, name []byte, r *Reader, want string
 // v2 and must never be rewritten; this test now runs the v4-based reader
 // against it.
 func TestReadV2Lz4Fixture(t *testing.T) {
+	// the fixture stores UTC days; the reader checks days against TimestampToDays
+	SetUTCDate()
+	defer SetDefaultDate()
+
 	r, err := NewReader("testdata/lz4_v2_fixture.lz4", false)
 	if err != nil {
 		t.Fatal(err)

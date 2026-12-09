@@ -265,7 +265,6 @@ func (w *Writer) worker(ctx context.Context) {
 				interval := w.autoInterval.GetInterval(u)
 				if interval != prevInterval {
 					w.logger.Info("chunk interval changed", zap.String("interval", interval.String()))
-					prevInterval = interval
 					atomic.StoreUint32(&w.stat.chunkInterval, uint32(interval.Seconds()))
 				}
 
@@ -480,7 +479,9 @@ func (w *Writer) cleaner(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			w.Cleanup()
+			if err := w.Cleanup(); err != nil {
+				w.logger.Error("cleanup failed", zap.Error(err))
+			}
 		}
 	}
 }

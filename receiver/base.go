@@ -75,7 +75,9 @@ func (base *Base) Init(logger *zap.Logger, config tags.TagConfig, opts ...Option
 	base.Tags = config
 
 	for _, optApply := range opts {
-		optApply(base)
+		if err := optApply(base); err != nil {
+			logger.Error("receiver option", zap.Error(err))
+		}
 	}
 }
 

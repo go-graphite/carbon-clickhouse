@@ -1,0 +1,50 @@
+version: "2"
+
+run:
+  timeout: 5m
+
+linters:
+  default: standard # errcheck, govet, ineffassign, staticcheck, unused
+  settings:
+    errcheck:
+      exclude-functions:
+        - (io.Closer).Close
+        - (net.Conn).Close
+        - (net.Conn).SetDeadline
+        - (net.Conn).SetReadDeadline
+        - (net.Conn).SetWriteDeadline
+        - (net.Listener).Close
+        - (*os.File).Close
+        - os.Remove
+        - os.RemoveAll
+        # in-memory builders never fail
+        - (*strings.Builder).WriteByte
+        - (*strings.Builder).WriteString
+        - (*bytes.Buffer).WriteByte
+        - (*bytes.Buffer).WriteString
+        - (*github.com/msaf1980/go-stringutils.Builder).WriteByte
+        - (*github.com/msaf1980/go-stringutils.Builder).WriteString
+    staticcheck:
+      checks:
+        - all
+        - -QF* # quick-fix suggestions
+        - -ST1000 # package comments
+        - -ST1003 # naming (RowBinary, ...)
+        - -ST1020
+        - -ST1021
+        - -ST1022
+  exclusions:
+    generated: strict
+    presets:
+      - std-error-handling
+    rules:
+      - path: _test\.go
+        linters: [errcheck]
+      - path: cmd/e2e-test/
+        linters: [errcheck]
+
+formatters:
+  enable:
+    - gofmt
+  exclusions:
+    generated: strict

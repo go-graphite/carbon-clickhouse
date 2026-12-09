@@ -23,7 +23,7 @@ type Struct struct {
 
 // Start ...
 func (s *Struct) Start() {
-	s.StartFunc(func() error { return nil })
+	_ = s.StartFunc(func() error { return nil }) // the callback never fails
 }
 
 // Stop ...

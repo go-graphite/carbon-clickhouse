@@ -322,7 +322,9 @@ func (app *App) Start() (err error) {
 	/* WRITER start end */
 
 	for _, uploader := range app.Uploaders {
-		uploader.Start()
+		if err := uploader.Start(); err != nil {
+			return err
+		}
 	}
 	/* UPLOADER end */
 

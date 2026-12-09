@@ -1,9 +1,8 @@
 package config
 
 import (
+	"encoding"
 	"fmt"
-
-	"github.com/BurntSushi/toml"
 )
 
 type CompAlgo int
@@ -31,7 +30,7 @@ type Compression struct {
 	CompAlgo
 }
 
-var _ toml.TextMarshaler = &Compression{}
+var _ encoding.TextMarshaler = &Compression{}
 
 // UnmarshalText from TOML
 func (c *Compression) UnmarshalText(text []byte) (err error) {

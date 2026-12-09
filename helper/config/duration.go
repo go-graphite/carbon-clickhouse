@@ -1,9 +1,8 @@
 package config
 
 import (
+	"encoding"
 	"time"
-
-	"github.com/BurntSushi/toml"
 )
 
 // Duration wrapper time.Duration for TOML
@@ -11,7 +10,7 @@ type Duration struct {
 	time.Duration
 }
 
-var _ toml.TextMarshaler = &Duration{}
+var _ encoding.TextMarshaler = &Duration{}
 
 // UnmarshalText from TOML
 func (d *Duration) UnmarshalText(text []byte) error {

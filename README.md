@@ -1,5 +1,5 @@
-[![deb](https://img.shields.io/badge/deb-packagecloud.io-844fec.svg)](https://packagecloud.io/go-graphite/stable)
-[![rpm](https://img.shields.io/badge/rpm-packagecloud.io-844fec.svg)](https://packagecloud.io/go-graphite/stable)
+[![CI](https://github.com/bzed/carbon-clickhouse/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/bzed/carbon-clickhouse/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/github/license/bzed/carbon-clickhouse)](LICENSE)
 
 # carbon-clickhouse
 Graphite metrics receiver with ClickHouse as storage

@@ -5,6 +5,7 @@ on:
     branches: [ master ]
     tags: [ 'v*' ]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -12,6 +13,9 @@ permissions:
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  PLATFORMS: linux/amd64,linux/arm64
 
 jobs:
   docker:
@@ -42,6 +46,23 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
 
+      - name: Build test image (amd64)
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: carbon-clickhouse:test
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke test image
+        run: |
+          docker run --rm carbon-clickhouse:test carbon-clickhouse -version
+          docker run --rm carbon-clickhouse:test sh -c \
+            'carbon-clickhouse -config-print-default > /tmp/c.conf && carbon-clickhouse -check-config -config /tmp/c.conf'
+          test "$(docker run --rm carbon-clickhouse:test id -un)" = carbon
+
       - name: Login to GitHub Container Registry
         if: github.event_name != 'pull_request'
         uses: docker/login-action@v4
@@ -50,13 +71,13 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push
+      - name: Build (all platforms) and push
         uses: docker/build-push-action@v7
         with:
-          # push for non-pr events
-          push: ${{ github.event_name != 'pull_request' }}
-          platforms: linux/amd64
           context: .
+          platforms: ${{ env.PLATFORMS }}
+          # push for non-pr events; pull requests only check that every platform builds
+          push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha

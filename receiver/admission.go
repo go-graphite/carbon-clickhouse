@@ -20,16 +20,6 @@ type Admission interface {
 	Changed() <-chan struct{}
 }
 
-// alwaysAccepting is the default gate: it never pauses.
-type alwaysAccepting struct{}
-
-func (alwaysAccepting) Accepting() bool { return true }
-func (alwaysAccepting) Changed() <-chan struct{} {
-	return neverChanged
-}
-
-var neverChanged = make(chan struct{})
-
 const (
 	acceptInitialDelay = 5 * time.Millisecond
 	acceptMaxDelay     = 1 * time.Second

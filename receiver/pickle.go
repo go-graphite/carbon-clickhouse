@@ -1,6 +1,7 @@
 package receiver
 
 import (
+	"context"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -10,7 +11,6 @@ import (
 
 	"github.com/lomik/graphite-pickle/framing"
 	"go.uber.org/zap"
-	"golang.org/x/net/context"
 )
 
 const maxPickleMessageSize = 67108864
