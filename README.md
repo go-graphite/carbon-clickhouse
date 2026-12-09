@@ -144,6 +144,18 @@ compress-data = true
 timeout = "1m0s"
 # save zero value to Timestamp column (for point and posts-reverse tables)
 zero-timestamp = false
+# Combine spool files that are already queued into one INSERT, so a backlog
+# becomes few large INSERTs instead of many tiny parts (default 100;
+# max-files-per-insert = 1 disables batching, one INSERT per file)
+# max-files-per-insert = 100
+# Total input size of the spool files in one INSERT
+# (also k, m and g units can be used, default "256m")
+# max-bytes-per-insert = "256m"
+# Send insert_deduplication_token with every INSERT so retries of the same
+# batch are idempotent (default true; insert-deduplication-token = false
+# disables the token). Check the prerequisites in
+# "Insert batching and deduplication" below before keeping it enabled.
+# insert-deduplication-token = true
 
 [upload.graphite_index]
 type = "index"
@@ -319,3 +331,81 @@ Relevant metrics:
 - `spool.size`, `spool.free`, `spool.accepting` (1/0), `spool.pauses`
 - receivers: `paused` (gauge 0/1), `rejected` (counter)
 - writer: `writeErrors`
+
+## Insert batching and deduplication
+
+Every INSERT ClickHouse receives creates a new data part on disk. Sending
+many tiny INSERTs per second, as happens while replaying a spool backlog,
+overloads the background merges ("too many parts" errors and merge pressure).
+The [ClickHouse insert best practice](https://clickhouse.com/docs/best-practices/selecting-an-insert-strategy)
+is to batch inserts: at least 1000 rows, ideally 10k–100k rows per batch, and
+about one insert per second per client. With the default
+`chunk-interval = "1s"` every chunk file is one INSERT, so one hour of outage
+would become ~3600 tiny parts per uploader. Batching turns a backlog of N
+tiny chunks into ~N/100 parts.
+
+Three per-uploader keys under `[upload.<name>]` control this:
+
+- `max-files-per-insert` (default `100`, `<= 0` falls back to the default) —
+  when a worker takes a file from the queue it forms a batch from that file
+  plus every other file that is *already queued* (non-blocking drain; nothing
+  is waited for or prefetched), up to this many files. `1` disables batching:
+  one INSERT per file, like in earlier versions.
+- `max-bytes-per-insert` (also `config.Size` units, default `256m`) — budget
+  of the *input* spool bytes (file sizes on disk, masters behind the symlinks)
+  that one INSERT may carry. A queued candidate that no longer fits is pushed
+  back to the queue and handled as part of a later batch. The first file of a
+  batch is always included, even if it alone exceeds the budget.
+- `insert-deduplication-token` (default `true`) — sends
+  `insert_deduplication_token` with every INSERT; `false` omits the parameter
+  entirely. With `max-files-per-insert = 1` and the token disabled the
+  behaviour is byte-identical to older versions: one INSERT per file, no token.
+
+All files of a batch are streamed into ONE
+`INSERT INTO <table> FORMAT RowBinary` request (gzip when `compress-data` is
+on). If the INSERT fails, the whole batch — the exact same frozen file set —
+is retried with the same token behind the shared per-uploader backoff, with
+the `/ping` probe while the remote keeps failing; files that arrive during the
+backoff are NOT smuggled into the retry but become a later batch. Files that
+vanish from the spool are dropped from the batch without failing the others.
+The cached types (`tree`, `index`, `series`, `tagged`) share one series cache
+across the whole batch, so each new series is sent exactly once per batch, and
+their cache is committed only after the entire batch has been inserted.
+
+### Idempotent retries: the deduplication token
+
+The token is a hex SHA-256 computed over the uploader name and the sorted
+base names of the batch files. The same batch always produces the same token,
+so a retry after an ambiguous failure ("did the server commit it or not?")
+resends the same rows under the same token and ClickHouse discards the
+duplicate instead of inserting twice. Files that arrive during a failing
+backoff form their own later batch and never mix into a retry. Unmarked files
+replayed by the startup rescan produce the same token as their committed
+attempt, so replicated tables dedup them as well.
+
+Server-side prerequisites (from the
+[ClickHouse dedup guide](https://clickhouse.com/docs/guides/developer/deduplicating-inserts-on-retries)):
+
+- Deduplication is applied **per partition**, and the token is only used when
+  deduplication is active for the target table: `Replicated*MergeTree` tables
+  (they keep a deduplication log by default) or non-replicated `MergeTree`
+  tables with `non_replicated_deduplication_window > 0`. On a plain
+  `MergeTree` with the window unset the token is ignored — harmless, but
+  retries there are not deduplicated.
+- Your ClickHouse version must know the `insert_deduplication_token` setting.
+  Check on the target server with:
+
+  ```sql
+  SELECT * FROM system.settings WHERE name = 'insert_deduplication_token'
+  ```
+
+  Servers that do not know the setting treat it as an unknown setting and
+  reject **every** INSERT that carries it, so on such servers set
+  `insert-deduplication-token = false` (each uploader keeps sending one
+  INSERT per batch as before, just without the token).
+
+Large batches also interact with `[upload.*] timeout`: the default `1m0s` is
+the HTTP client timeout for the whole request, including up to
+`max-bytes-per-insert` input bytes. Operators with big backlogs and large
+budgets may need to raise `timeout`; conversely, a big batch delays the first
+finished marker of the files it contains until the whole INSERT succeeds.
