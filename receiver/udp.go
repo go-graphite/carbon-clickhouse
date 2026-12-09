@@ -3,7 +3,6 @@ package receiver
 import (
 	"bytes"
 	"context"
-	"errors"
 	"net"
 	"strings"
 	"sync/atomic"
@@ -37,39 +36,27 @@ func (rcv *UDP) receiveWorker(ctx context.Context) {
 
 	buffer := GetBuffer()
 
-ReceiveLoop:
 	for {
-
-		// While the spool is full, read datagrams and drop them, counting
-		// the rejections. The short read deadline re-checks the gate even
-		// without incoming datagrams.
-		paused := !rcv.accepting()
-		atomic.StoreInt64(&rcv.stat.paused, boolToPaused(paused))
-		if paused {
-			rcv.conn.SetReadDeadline(time.Now().Add(gateCheckInterval))
-		} else {
-			rcv.conn.SetReadDeadline(time.Time{})
-		}
-
+		// Blocking read without any deadline: reads only wake on incoming
+		// datagrams (or shutdown), so an idle or paused receiver burns no
+		// CPU. The gate state is checked per received datagram.
 		n, peer, err := rcv.conn.ReadFromUDP(buffer.Body[:])
 		if err != nil {
-			var netErr net.Error
-			if errors.As(err, &netErr) && netErr.Timeout() {
-				continue ReceiveLoop
-			}
 			if strings.Contains(err.Error(), "use of closed network connection") {
-				break ReceiveLoop
+				break
 			}
 			atomic.AddUint64(&rcv.stat.errors, 1)
 			rcv.logger.Error("ReadFromUDP failed", zap.Error(err), zap.String("peer", peer.String()))
-			continue ReceiveLoop
+			continue
 		}
 
-		if paused || !rcv.accepting() {
+		// While the spool is full, read datagrams and drop them, counting
+		// the rejections.
+		if !rcv.accepting() {
 			if n > 0 {
 				atomic.AddUint64(&rcv.stat.rejected, 1)
 			}
-			continue ReceiveLoop
+			continue
 		}
 
 		if n > 0 {
@@ -112,6 +99,7 @@ func (rcv *UDP) Listen(addr *net.UDPAddr) error {
 		}
 
 		rcv.Go(rcv.receiveWorker)
+		rcv.Go(rcv.watchPausedGauge)
 
 		return nil
 	})

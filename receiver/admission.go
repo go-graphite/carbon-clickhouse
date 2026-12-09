@@ -31,10 +31,6 @@ func (alwaysAccepting) Changed() <-chan struct{} {
 var neverChanged = make(chan struct{})
 
 const (
-	// gateCheckInterval bounds how long a single accept/read waits, so gate
-	// flips are noticed even if the Changed() wakeup is missed.
-	gateCheckInterval = 100 * time.Millisecond
-
 	acceptInitialDelay = 5 * time.Millisecond
 	acceptMaxDelay     = 1 * time.Second
 
@@ -81,10 +77,13 @@ func (base *Base) boundAddr() net.Addr {
 }
 
 // setGateListener stores the current listener; the bound address is tracked
-// from it so Addr() stays stable across re-binds.
+// from it so Addr() stays stable across re-binds. It also bumps the listener
+// generation, so a watcher observing a stale pause never closes a listener
+// the accept loop has since replaced.
 func (base *Base) setGateListener(ln *net.TCPListener) {
 	base.gateMu.Lock()
 	base.gateListener = ln
+	base.gateListenerGen++
 	if ln != nil {
 		base.boundListenerAddr = ln.Addr()
 	}
@@ -107,6 +106,31 @@ func (base *Base) closeGateListener() {
 	if ln != nil {
 		ln.Close()
 	}
+}
+
+// gateListenerGeneration snapshots the generation of the currently stored
+// listener. A watcher snapshots it before acting on a pause observation and
+// closes only via closeGateListenerIfGen, so a pause→resume pair the accept
+// loop has already full-processed cannot leave it closing a fresh listener.
+func (base *Base) gateListenerGeneration() uint64 {
+	base.gateMu.Lock()
+	defer base.gateMu.Unlock()
+	return base.gateListenerGen
+}
+
+// closeGateListenerIfGen closes the currently stored listener only if it is
+// still the one from generation gen; a listener bound by a later re-bind
+// (gen bumped) is left alone.
+func (base *Base) closeGateListenerIfGen(gen uint64) {
+	base.gateMu.Lock()
+	if base.gateListener != nil && base.gateListenerGen == gen {
+		ln := base.gateListener
+		base.gateListener = nil
+		base.gateMu.Unlock()
+		ln.Close()
+		return
+	}
+	base.gateMu.Unlock()
 }
 
 func (base *Base) trackConn(conn net.Conn) net.Conn {
@@ -145,19 +169,57 @@ func (c *trackedConn) Close() error {
 	return c.Conn.Close()
 }
 
-// waitGate blocks until the gate signals a change, the receiver is stopped,
-// or the safety timer fires (guards against a missed Changed() wakeup).
-// It returns false only when ctx is done.
-func (base *Base) waitGate(ctx context.Context) bool {
-	timer := time.NewTimer(gateCheckInterval)
-	defer timer.Stop()
-	select {
-	case <-base.gateChanged():
-		return true
-	case <-ctx.Done():
-		return false
-	case <-timer.C:
-		return true
+// watchGateListener runs the race-free gate wait loop (take the Changed()
+// channel first, then read Accepting, then wait on the channel) and, when it
+// observes the gate paused, closes the current gate listener via
+// closeGateListenerIfGen: that unblocks a blocking Accept in serveGated with
+// net.ErrClosed, which puts the serve loop into its pause branch. It exits
+// when ctx is done. Started by serveGated via base.Go.
+func (base *Base) watchGateListener(ctx context.Context) {
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		// Race-free read: take the channel FIRST, so a flip in between
+		// closes it and the wait below returns immediately.
+		ch := base.gateChanged()
+		if ch == nil {
+			return // no admission gate: never pauses
+		}
+		// Snapshot the listener generation BEFORE reading the gate state:
+		// on a pause, close the listener only if the accept loop has not
+		// replaced it since.
+		gen := base.gateListenerGeneration()
+		if !base.accepting() {
+			base.closeGateListenerIfGen(gen)
+		}
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+// watchPausedGauge runs the same race-free wait loop maintaining only
+// base.stat.paused (the gauge is 1 while the gate is paused). Started by
+// UDP.Listen via base.Go, because unlike the TCP receivers UDP has no
+// serveGated loop to do the bookkeeping. Exits when ctx is done.
+func (base *Base) watchPausedGauge(ctx context.Context) {
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		ch := base.gateChanged()
+		if ch == nil {
+			return // no admission gate: never pauses
+		}
+		atomic.StoreInt64(&base.stat.paused, boolToPaused(!base.accepting()))
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return
+		}
 	}
 }
 
@@ -174,10 +236,12 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 
 // serveGated runs the accept loop for a TCP listener, honouring the
 // admission gate. It is called right after the initial bind (which Listen
-// performs, so bind errors are returned to Listen); on pause it closes the
-// listener and all active connections, waits for the gate to flip, then
-// re-binds the same address. Accept errors that are not "listener closed"
-// back off from 5 ms, doubling to 1 s. Shutdown via ctx never blocks.
+// performs, so bind errors are returned to Listen). A watcher goroutine
+// (watchGateListener) closes the listener when the gate pauses, which
+// unblocks the loop's Accept; the loop then closes all active connections,
+// counts them as rejected and waits race-free on the gate for the resume,
+// then re-binds the same address. Accept errors that are not "listener
+// closed" back off from 5 ms, doubling to 1 s. Shutdown via ctx never blocks.
 func (base *Base) serveGated(ctx context.Context, addr *net.TCPAddr, handle func(net.Conn)) error {
 	ln := base.takeGateListener()
 	if ln == nil {
@@ -188,6 +252,8 @@ func (base *Base) serveGated(ctx context.Context, addr *net.TCPAddr, handle func
 	}
 	base.setGateListener(ln)
 
+	base.Go(base.watchGateListener)
+
 	var delay time.Duration
 	paused := false
 
@@ -196,6 +262,11 @@ func (base *Base) serveGated(ctx context.Context, addr *net.TCPAddr, handle func
 			base.closeGateListener()
 			return nil
 		}
+
+		// Race-free gate read: take the channel FIRST, then read the state.
+		// A flip in between closes the channel we just took, so every wait
+		// below returns immediately and the loop re-derives from scratch.
+		ch := base.gateChanged()
 
 		if base.accepting() {
 			if paused {
@@ -216,22 +287,15 @@ func (base *Base) serveGated(ctx context.Context, addr *net.TCPAddr, handle func
 				delay = 0
 			}
 
-			// bounded wait so gate flips are noticed even without a new connection
-			if err := ln.SetDeadline(time.Now().Add(gateCheckInterval)); err != nil {
-				base.logger.Warn("failed to set accept deadline", zap.Error(err))
-			}
-
+			// Blocking accept without a deadline: the gate watcher closes
+			// the listener on pause, which unblocks us with net.ErrClosed.
 			conn, err := ln.Accept()
 			if err != nil {
 				if ctx.Err() != nil {
 					continue // loop top shuts down
 				}
-				var netErr net.Error
-				if errors.As(err, &netErr) && netErr.Timeout() {
-					continue // no connection; re-check the gate next round
-				}
 				if errors.Is(err, net.ErrClosed) {
-					ln = nil // closed during pause or shutdown
+					ln = nil // closed on pause (by the watcher) or on shutdown
 					continue
 				}
 				delay = nextAcceptDelay(delay)
@@ -264,10 +328,18 @@ func (base *Base) serveGated(ctx context.Context, addr *net.TCPAddr, handle func
 				zap.String("addr", addr.String()), zap.Uint64("rejected", rejected))
 		}
 
-		if !base.waitGate(ctx) {
+		if ch == nil {
+			// unreachable: a nil gate is always accepting (see gateChanged)
+			<-ctx.Done()
 			atomic.StoreInt64(&base.stat.paused, 0)
 			return nil
 		}
-		// loop top re-checks accepting()
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			atomic.StoreInt64(&base.stat.paused, 0)
+			return nil
+		}
+		// loop top re-derives from scratch
 	}
 }

@@ -61,6 +61,42 @@ func (g *fakeGate) flip(accepting bool) {
 func (g *fakeGate) Pause()  { g.flip(false) }
 func (g *fakeGate) Resume() { g.flip(true) }
 
+// flippingGate wraps a fakeGate and flips the state inside its own Changed()
+// method: the 1st call pauses, the 2nd call resumes, before returning the
+// current channel; no other flips ever. A receiver that misses either flip —
+// because it reads the state before taking the Changed() channel, or re-arms
+// the wait behind a timer — blocks in a wait that never returns and can no
+// longer serve. The test never calls Pause/Resume explicitly.
+type flippingGate struct {
+	fakeGate
+
+	mu    sync.Mutex
+	calls int
+}
+
+func newFlippingGate() *flippingGate {
+	g := &flippingGate{}
+	g.accepting.Store(true)
+	g.changed = make(chan struct{})
+	return g
+}
+
+func (g *flippingGate) Changed() <-chan struct{} {
+	g.mu.Lock()
+	g.calls++
+	call := g.calls
+	g.mu.Unlock()
+
+	switch call {
+	case 1:
+		g.Pause()
+	case 2:
+		g.Resume()
+	}
+
+	return g.fakeGate.Changed()
+}
+
 func statValue(t *testing.T, rcv Receiver, metric string) float64 {
 	t.Helper()
 	values := map[string]float64{}
@@ -192,6 +228,73 @@ func TestTCPRefusesWhilePaused(t *testing.T) {
 		{Path: "a.b", Value: 2.5, Timestamp: ts2, Days: uint16(ts2 / 86400)},
 	}, 0, uint32(time.Now().Unix()))
 	b2.Release()
+}
+
+// TestGateFlipInsideChangedIsNotMissed pins the gate wait pattern: the gate
+// flips to paused inside its 1st Changed() call and back inside its 2nd, and
+// is never touched explicitly again. The receiver must re-derive the final
+// accepting state from scratch and serve data with the paused gauge at 0.
+func TestGateFlipInsideChangedIsNotMissed(t *testing.T) {
+	writeChan := make(chan *RowBinary.WriteBuffer, 1)
+	gate := newFlippingGate()
+
+	rcv, err := New("tcp://127.0.0.1:0", tags.DisabledTagConfig(),
+		ParseThreads(1),
+		WriteChan(writeChan),
+		WithAdmission(gate),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rcv.Stop()
+
+	addr := rcv.(*TCP).Addr()
+	if addr == nil {
+		t.Fatal("nil address")
+	}
+
+	// The two flips happen inside the receiver's own Changed() calls, so the
+	// listener may be closed and immediately re-bound while we try to serve
+	// (a dial landing in that transient window gets RST). Retry the whole
+	// attempt (dial + send + receive) for up to 3 s: an implementation that
+	// missed a flip blocks in a wait that never returns and never serves,
+	// so it fails here while this one converges once the flips are done.
+	ts := uint32(time.Now().Unix())
+	deadline := time.Now().Add(3 * time.Second)
+	served := false
+	var lastErr error
+	for !served {
+		var conn net.Conn
+		conn, lastErr = net.DialTimeout("tcp", addr.String(), time.Second)
+		if lastErr == nil {
+			_, lastErr = fmt.Fprintf(conn, "a.b 1.5 %d\n", ts)
+		}
+		if lastErr == nil {
+			select {
+			case b := <-writeChan:
+				verifyIndexUploaded(t, bytes.NewReader(b.Bytes()), []reader.Point{
+					{Path: "a.b", Value: 1.5, Timestamp: ts, Days: uint16(ts / 86400)},
+				}, 0, uint32(time.Now().Unix()))
+				b.Release()
+				served = true
+				conn.Close()
+				continue
+			case <-time.After(time.Until(deadline)): // fires immediately once past the deadline
+				lastErr = errors.New("no data delivered")
+			}
+		}
+		if conn != nil {
+			conn.Close()
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("receiver did not serve after flips inside Changed(): %v", lastErr)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	if v := statValue(t, rcv, "paused"); v != 0 {
+		t.Fatalf("paused gauge: got %v, want 0", v)
+	}
 }
 
 // pickleFrame prefixes payload with a 4-byte big-endian length, as expected
