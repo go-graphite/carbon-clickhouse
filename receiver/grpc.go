@@ -61,6 +61,9 @@ func (g *GRPC) Listen(addr *net.TCPAddr) error {
 			defer s.Stop()
 
 			if err := s.Serve(tcpListener); err != nil {
+				if ctx.Err() != nil {
+					return // shutting down: the server was stopped on purpose
+				}
 				g.logger.Fatal("failed to serve", zap.Error(err))
 			}
 
