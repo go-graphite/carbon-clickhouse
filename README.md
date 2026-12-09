@@ -114,6 +114,14 @@ chunk-interval = "1s"
 # chunk-auto-interval = "5:10s,20:60s"
 chunk-auto-interval = ""
 
+# Spool budget: while ClickHouse is unavailable, received data is buffered in
+# the data directory. These options stop ingestion at a configured limit so
+# the disk never fills up; see "Behaviour when ClickHouse is unavailable".
+# Maximum total size of the spool in bytes (also k, m and g units can be used), 0 = unlimited
+max-size = 0
+# Pause ingestion while free disk space is below this value (also k, m and g units can be used)
+min-free = "1g"
+
 # Compression algorithm to use when storing temporary files.
 # Might be useful to reduce space usage when Clickhouse is unavailable for an extended period of time.
 # Currently supported: none, lz4
@@ -273,3 +281,41 @@ enabled = false
 #     "* host.measurement* template_match=none",
 # ] 
 ```
+
+## Behaviour when ClickHouse is unavailable
+
+While ClickHouse is unreachable carbon-clickhouse keeps working by itself:
+
+- Received data is buffered ("spooled") in the data directory (`data.path`)
+  as chunk files and uploaded as soon as ClickHouse answers again. A chunk
+  is deleted from the spool once every upload destination has it, and the
+  spool is re-linked and cleaned up automatically (no restart needed).
+- Every uploader retries with a shared exponential backoff (1s, doubling up
+  to 60s, with jitter) and probes `GET <base-url>/ping` while uploads are
+  failing, so it neither hammers ClickHouse nor burns CPU.
+- The spool is capped by `data.max-size` (default `0` = unlimited) and
+  `data.min-free` (default `1g`). Ingestion is **paused** when the spool
+  reaches `max-size`, when free disk space drops below `min-free`, or
+  immediately when a write fails with ENOSPC/EDQUOT. It **resumes** only
+  when the spool has drained to 90% of `max-size` and free space is back
+  above `min-free` + 10% (hysteresis, so the state does not flap while
+  usage hovers at the threshold). Clients are expected to fail over to
+  other nodes while ingestion is paused.
+
+Behaviour per protocol while paused:
+
+| Protocol | Behaviour |
+| --- | --- |
+| TCP, pickle | The listening socket and existing connections are closed (relays get "connection refused" and fail over); the listener is re-bound on the same port on resume |
+| Prometheus remote-write, telegraf HTTP JSON | HTTP `503` with `Retry-After: 30` |
+| gRPC | `codes.Unavailable` ("carbon-clickhouse spool full") |
+| UDP | Datagrams are dropped and counted |
+
+Requests already in flight complete normally. Internal metrics (collector,
+local endpoint) keep flowing.
+
+Relevant metrics:
+
+- `spool.size`, `spool.free`, `spool.accepting` (1/0), `spool.pauses`
+- receivers: `paused` (gauge 0/1), `rejected` (counter)
+- writer: `writeErrors`

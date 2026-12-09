@@ -97,6 +97,8 @@ type dataConfig struct {
 	CompAlgo     *config.Compression       `toml:"compression"`
 	CompLevel    int                       `toml:"compression-level"`
 	UTCDate      bool                      `toml:"utc-date"`
+	MaxSize      config.Size               `toml:"max-size"`
+	MinFree      config.Size               `toml:"min-free"`
 }
 
 // Config ...
@@ -136,6 +138,8 @@ func NewConfig() *Config {
 			AutoInterval: config.NewChunkAutoInterval(),
 			CompAlgo:     &config.Compression{CompAlgo: config.CompAlgoNone},
 			CompLevel:    0,
+			MaxSize:      0,      // 0 = unlimited spool
+			MinFree:      1 << 30, // keep at least 1g free on the spool partition
 		},
 		Udp: udpConfig{
 			Listen:         ":2003",
