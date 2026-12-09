@@ -173,8 +173,13 @@ by the builder against the code:
 | `ignored-tagged-metrics` | tagged |
 | `ignored-patterns` | points, points-reverse |
 
-"Set explicitly" means present in the TOML (BurntSushi `MetaData.IsDefined`),
-not "differs from the default".
+"Set" means the option has a non-zero value after parsing (true, non-empty,
+non-nil), the rule `NewUploader` already uses for `ignored-patterns` and
+`ignored-tagged-metrics`; the new checks extend that existing code instead of
+plumbing TOML metadata. `daily-prewrite` gets its `1h` default only for
+`index`/`tagged`, so it never warns unless a user sets it elsewhere.
+(Changed during planning from "present in the TOML": same intent, reuses the
+existing pattern.)
 
 Also fix in passing: the row-size estimate in `Tagged.parseName` counts
 `Version` as 2 bytes (`SIZE_INT16`); it is written as UInt32. Use
