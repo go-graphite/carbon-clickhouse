@@ -128,7 +128,8 @@ min-free = "1g"
 compression = "none"
 
 # Compression level to use.
-# For "lz4" 0 means use normal LZ4, >=1 use LZ4HC with this depth (the higher - the better compression, but slower)
+# For "lz4" 0 means use normal LZ4, >=1 uses LZ4HC-class levels 1-9 of the lz4 v4 family
+# (the higher - the better compression, but slower); values out of range are clamped.
 compression-level = 0
 
 # Date are broken by default (not always in UTC)

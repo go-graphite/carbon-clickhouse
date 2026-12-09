@@ -15,12 +15,46 @@ import (
 	"github.com/lomik/carbon-clickhouse/helper/config"
 	"github.com/lomik/carbon-clickhouse/helper/stop"
 	"github.com/lomik/zapwriter"
-	"github.com/pierrec/lz4"
+	"github.com/pierrec/lz4/v4"
 	"go.uber.org/zap"
 )
 
 // cleanupInterval is how often the self-healing spool sweep runs.
 const cleanupInterval = 10 * time.Second
+
+// lz4CompressionLevel maps the configured [data] compression-level to an lz4
+// v4 compression level. Values outside the documented 0-9 contract are
+// clamped, not rejected, so existing installations still start after the
+// v2->v4 upgrade: <=0 maps to lz4.Fast, 1..9 map 1:1 to lz4.Level1..
+// lz4.Level9 and >9 clamps to lz4.Level9.
+func lz4CompressionLevel(level int) lz4.CompressionLevel {
+	if level < 1 {
+		return lz4.Fast
+	}
+	if level > 9 {
+		return lz4.Level9
+	}
+	switch level {
+	case 1:
+		return lz4.Level1
+	case 2:
+		return lz4.Level2
+	case 3:
+		return lz4.Level3
+	case 4:
+		return lz4.Level4
+	case 5:
+		return lz4.Level5
+	case 6:
+		return lz4.Level6
+	case 7:
+		return lz4.Level7
+	case 8:
+		return lz4.Level8
+	default:
+		return lz4.Level9
+	}
+}
 
 type compWriter interface {
 	Write([]byte) (int, error)
@@ -57,7 +91,7 @@ type Writer struct {
 	autoInterval *config.ChunkAutoInterval
 	compAlgo     config.CompAlgo
 	compLevel    int
-	lz4Header    lz4.Header
+	lz4Options   []lz4.Option    // prebuilt per-chunk lz4 writer options (see New)
 	inProgress   map[string]bool // current writing files
 	logger       *zap.Logger
 	uploaders    []string
@@ -98,9 +132,20 @@ func New(in chan *RowBinary.WriteBuffer, path string, switchSize int64, autoInte
 
 	switch compAlgo {
 	case config.CompAlgoLZ4:
-		wr.lz4Header = lz4.Header{
-			BlockMaxSize:     4 << 20,
-			CompressionLevel: compLevel,
+		if compLevel < 0 || compLevel > 9 {
+			wr.logger.Warn("clamping compression-level",
+				zap.Int("level", compLevel),
+				zap.Int("allowed-min", 0),
+				zap.Int("allowed-max", 9),
+			)
+		}
+		wr.lz4Options = []lz4.Option{
+			lz4.BlockSizeOption(lz4.Block4Mb),
+			// No ChecksumOption: v4's default keeps the frame content checksum
+			// ON, matching v2, whose Header.NoChecksum=false also wrote one.
+			// Spool integrity matters after disk-full truncations, so this
+			// must not silently turn off (reviewer amendment).
+			lz4.CompressionLevelOption(lz4CompressionLevel(compLevel)),
 		}
 	}
 
@@ -259,7 +304,7 @@ func (w *Writer) worker(ctx context.Context) {
 			var fileExtension string
 			switch w.compAlgo {
 			case config.CompAlgoLZ4:
-				fileExtension = lz4.Extension
+				fileExtension = RowBinary.Lz4Extension
 			}
 
 			fn = path.Join(w.path, fmt.Sprintf("default.%d%s", time.Now().UnixNano(), fileExtension))
@@ -292,7 +337,25 @@ func (w *Writer) worker(ctx context.Context) {
 				wr = out
 			case config.CompAlgoLZ4:
 				lz4w := lz4.NewWriter(out)
-				lz4w.Header = w.lz4Header
+				if aerr := lz4w.Apply(w.lz4Options...); aerr != nil {
+					// The options are pre-validated by clamping in New, so
+					// this can only happen on a programmer error. Treat it
+					// like a chunk-open failure: log, drop the file and
+					// retry through OpenLoop.
+					out.Close()
+					w.logger.Error("lz4 writer options rejected", zap.String("filename", fn), zap.Error(aerr))
+
+					// check exit channel
+					select {
+					case <-ctx.Done():
+						break OpenLoop
+					default:
+					}
+
+					time.Sleep(time.Second)
+
+					continue OpenLoop
+				}
 				cwr = lz4w
 				wr = lz4w
 			}
