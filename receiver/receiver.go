@@ -103,6 +103,16 @@ func BlacklistRegex(regex string) Option {
 	}
 }
 
+// WithAdmission creates option for New constructor
+func WithAdmission(a Admission) Option {
+	return func(r interface{}) error {
+		if t, ok := r.(*Base); ok {
+			t.admission = a
+		}
+		return nil
+	}
+}
+
 // New creates udp, tcp, pickle receiver
 func New(dsn string, config tags.TagConfig, opts ...Option) (Receiver, error) {
 	u, err := url.Parse(dsn)

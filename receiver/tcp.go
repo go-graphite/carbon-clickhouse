@@ -5,7 +5,6 @@ import (
 	"context"
 	"io"
 	"net"
-	"strings"
 	"sync/atomic"
 	"time"
 
@@ -16,19 +15,15 @@ import (
 type TCP struct {
 	Base
 	parseChan chan *Buffer
-	listener  *net.TCPListener
 }
 
 // Addr returns binded socket address. For bind port 0 in tests
 func (rcv *TCP) Addr() net.Addr {
-	if rcv.listener == nil {
-		return nil
-	}
-	return rcv.listener.Addr()
+	return rcv.boundAddr()
 }
 
 func (rcv *TCP) Stat(send func(metric string, value float64)) {
-	rcv.SendStat(send, "metricsReceived", "errors", "active", "futureDropped", "pastDropped", "tooLongDropped", "blacklistRegexDropped")
+	rcv.SendStat(send, "metricsReceived", "errors", "active", "futureDropped", "pastDropped", "tooLongDropped", "blacklistRegexDropped", "paused", "rejected")
 }
 
 func (rcv *TCP) HandleConnection(conn net.Conn) {
@@ -105,33 +100,19 @@ func (rcv *TCP) Listen(addr *net.TCPAddr) error {
 		if err != nil {
 			return err
 		}
+		rcv.setGateListener(tcpListener)
 
 		rcv.Go(func(ctx context.Context) {
 			<-ctx.Done()
-			tcpListener.Close()
+			rcv.closeGateListener()
 		})
 
 		handler := rcv.HandleConnection
 
 		rcv.Go(func(ctx context.Context) {
-			defer tcpListener.Close()
-
-			for {
-
-				conn, err := tcpListener.Accept()
-				if err != nil {
-					if strings.Contains(err.Error(), "use of closed network connection") {
-						break
-					}
-					rcv.logger.Warn("failed to accept connection", zap.Error(err))
-					continue
-				}
-
-				rcv.Go(func(ctx context.Context) {
-					handler(conn)
-				})
+			if err := rcv.serveGated(ctx, tcpListener.Addr().(*net.TCPAddr), handler); err != nil {
+				rcv.logger.Error("serve gated failed", zap.Error(err))
 			}
-
 		})
 
 		for i := 0; i < rcv.parseThreads; i++ {
@@ -139,8 +120,6 @@ func (rcv *TCP) Listen(addr *net.TCPAddr) error {
 				rcv.PlainParser(ctx, rcv.parseChan)
 			})
 		}
-
-		rcv.listener = tcpListener
 
 		return nil
 	})
