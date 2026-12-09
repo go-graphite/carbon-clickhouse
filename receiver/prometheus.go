@@ -2,7 +2,6 @@ package receiver
 
 import (
 	"context"
-	"io"
 	"math"
 	"net"
 	"net/http"
@@ -23,7 +22,13 @@ var nameLabel = []byte("\n\b__name__\x12")
 
 type PrometheusRemoteWrite struct {
 	Base
-	listener *net.TCPListener
+	listener   *net.TCPListener
+	httpServer *http.Server
+}
+
+// server returns the HTTP server instance; for tests
+func (rcv *PrometheusRemoteWrite) server() *http.Server {
+	return rcv.httpServer
 }
 
 func (rcv *PrometheusRemoteWrite) unpackFast(ctx context.Context, bufBody []byte) error {
@@ -183,9 +188,21 @@ func (rcv *PrometheusRemoteWrite) ServeHTTP(w http.ResponseWriter, r *http.Reque
 	}
 	atomic.StoreInt64(&rcv.stat.paused, 0)
 
-	compressed, err := io.ReadAll(r.Body)
+	compressed, bodyStatus, err := readLimitedBody(w, r)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		http.Error(w, err.Error(), bodyStatus)
+		return
+	}
+
+	// Check the claimed decoded length before allocating: a small body can
+	// declare a decompression bomb far above maxSnappyDecodedSize.
+	decodedLen, err := snappy.DecodedLen(compressed)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if decodedLen > maxSnappyDecodedSize {
+		http.Error(w, "snappy decoded block is too large", http.StatusRequestEntityTooLarge)
 		return
 	}
 
@@ -224,11 +241,14 @@ func (rcv *PrometheusRemoteWrite) Listen(addr *net.TCPAddr) error {
 		}
 
 		s := &http.Server{
-			Handler:        rcv,
-			ReadTimeout:    10 * time.Second,
-			WriteTimeout:   10 * time.Second,
-			MaxHeaderBytes: 1 << 20,
+			Handler:           rcv,
+			ReadTimeout:       10 * time.Second,
+			ReadHeaderTimeout: 10 * time.Second,
+			WriteTimeout:      10 * time.Second,
+			IdleTimeout:       2 * time.Minute,
+			MaxHeaderBytes:    1 << 20,
 		}
+		rcv.httpServer = s
 
 		rcv.Go(func(ctx context.Context) {
 			<-ctx.Done()

@@ -3,7 +3,6 @@ package receiver
 import (
 	"bytes"
 	"context"
-	"io"
 	"math"
 	"net"
 	"net/http"
@@ -30,7 +29,13 @@ type TelegrafHttpPayload struct {
 
 type TelegrafHttpJson struct {
 	Base
-	listener *net.TCPListener
+	listener   *net.TCPListener
+	httpServer *http.Server
+}
+
+// server returns the HTTP server instance; for tests
+func (rcv *TelegrafHttpJson) server() *http.Server {
+	return rcv.httpServer
 }
 
 func TelegrafEncodeTags(tags map[string]string) string {
@@ -151,9 +156,9 @@ func (rcv *TelegrafHttpJson) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	atomic.StoreInt64(&rcv.stat.paused, 0)
 
-	body, err := io.ReadAll(r.Body)
+	body, bodyStatus, err := readLimitedBody(w, r)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		http.Error(w, err.Error(), bodyStatus)
 		return
 	}
 	if err = rcv.process(r.Context(), body); err != nil {
@@ -183,11 +188,14 @@ func (rcv *TelegrafHttpJson) Listen(addr *net.TCPAddr) error {
 		}
 
 		s := &http.Server{
-			Handler:        rcv,
-			ReadTimeout:    10 * time.Second,
-			WriteTimeout:   10 * time.Second,
-			MaxHeaderBytes: 1 << 20,
+			Handler:           rcv,
+			ReadTimeout:       10 * time.Second,
+			ReadHeaderTimeout: 10 * time.Second,
+			WriteTimeout:      10 * time.Second,
+			IdleTimeout:       2 * time.Minute,
+			MaxHeaderBytes:    1 << 20,
 		}
+		rcv.httpServer = s
 
 		rcv.Go(func(ctx context.Context) {
 			<-ctx.Done()
