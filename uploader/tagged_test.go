@@ -909,6 +909,67 @@ func TestTaggedPrewrite(t *testing.T) {
 	})
 }
 
+func TestTaggedZeroTimestamp(t *testing.T) {
+	ts := uint32(time.Now().Unix())
+	points := []point{
+		{path: "writtenBytes?app=carbon-clickhouse", value: 1.0, time: ts, version: ts},
+	}
+
+	filename, err := writeFile(points, config.CompAlgoNone, 0)
+	if err != nil {
+		t.Fatalf("writeFile() got error: %v", err)
+	}
+	defer os.Remove(filename)
+
+	for _, zero := range []bool{false, true} {
+		name := "NotZero"
+		if zero {
+			name = "Zero"
+		}
+		t.Run(name, func(t *testing.T) {
+			base := &Base{
+				queue:   make(chan string, 1024),
+				inQueue: make(map[string]bool),
+				logger:  zapwriter.Logger("upload"),
+				config:  &Config{TableName: "test", ZeroTimestamp: zero},
+			}
+			u := NewTagged(base)
+
+			var out bytes.Buffer
+			start := uint32(time.Now().Unix())
+			n, err := u.parseFile(filename, &out, make(map[string]bool))
+			end := uint32(time.Now().Unix())
+			if err != nil {
+				t.Fatalf("Tagged.parseFile() got error: %v", err)
+			}
+			if n != 1 {
+				t.Fatalf("Tagged.parseFile() got %d, want 1", n)
+			}
+
+			rec := taggedRecord{}
+			br := reader.NewReader(&out)
+			rows := 0
+			var recErr error
+			for recErr = rec.Read(br); recErr == nil; recErr = rec.Read(br) {
+				rows++
+				if zero {
+					if rec.version != 0 {
+						t.Errorf("[%d].version got %d, want 0 (zero-timestamp)", rows, rec.version)
+					}
+				} else if rec.version < start || rec.version > end {
+					t.Errorf("[%d].version got %d, want between %d and %d", rows, rec.version, start, end)
+				}
+			}
+			if recErr != io.EOF {
+				t.Fatalf("taggedRecord.Read() got error: %v", recErr)
+			}
+			if rows != 2 { // __name__=writtenBytes and app=carbon-clickhouse
+				t.Fatalf("got %d rows, want 2", rows)
+			}
+		})
+	}
+}
+
 func verifyTaggedPrewriteRecords(t *testing.T, want []taggedRecord, b io.Reader, start, end uint32) {
 	t.Helper()
 

@@ -140,7 +140,7 @@ func (u *Tagged) parseName(name string, days uint16, version uint32,
 		RowBinary.SIZE_INT64 + len(mPath) +
 		RowBinary.SIZE_INT64 + len(name) +
 		RowBinary.SIZE_INT64 + //  tagsBuf.Len() not known at this step
-		RowBinary.SIZE_INT16 //version
+		RowBinary.SIZE_INT32 // version (UInt32)
 
 	// don't upload any other tag but __name__
 	// if either main metric (m.Path) or each metric (*) is ignored
@@ -150,7 +150,7 @@ func (u *Tagged) parseName(name string, days uint16, version uint32,
 			RowBinary.SIZE_INT64 + len(t) +
 			RowBinary.SIZE_INT64 + len(name) +
 			RowBinary.SIZE_INT64 + // tagsBuf.Len() not known at this step
-			RowBinary.SIZE_INT16 //version
+			RowBinary.SIZE_INT32 // version (UInt32)
 
 		if sizeTags >= tagsBuff.wb.FreeSize() {
 			return errBufOverflow
@@ -222,7 +222,10 @@ func (u *Tagged) parseFile(filename string, out io.Writer, newSeries map[string]
 	var err error
 	var n uint64
 
-	version := uint32(time.Now().Unix())
+	var version uint32
+	if !u.config.ZeroTimestamp {
+		version = uint32(time.Now().Unix())
+	}
 
 	reader, err = RowBinary.NewReader(filename, false)
 	if err != nil {

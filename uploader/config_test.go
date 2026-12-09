@@ -5,9 +5,57 @@ import (
 	"time"
 
 	"github.com/BurntSushi/toml"
+	"github.com/lomik/carbon-clickhouse/helper/config"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestIgnoredOptions(t *testing.T) {
+	hour := config.Duration{Duration: time.Hour}
+
+	testCases := []struct {
+		name string
+		cfg  Config
+		want []string
+	}{
+		{
+			name: "indexIgnoresZeroTimestamp",
+			cfg:  Config{Type: "index", ZeroTimestamp: true},
+			want: []string{"zero-timestamp"},
+		},
+		{
+			name: "pointsIgnoresHashAndDailyPrewrite",
+			cfg:  Config{Type: "points", Hash: "city64", DailyPrewrite: &hour},
+			want: []string{"daily-prewrite", "hash"},
+		},
+		{
+			name: "taggedUsesZeroTimestamp",
+			cfg:  Config{Type: "tagged", ZeroTimestamp: true},
+		},
+		{
+			name: "taggedUsesIgnoredTaggedMetrics",
+			cfg:  Config{Type: "tagged", IgnoredTaggedMetrics: []string{"some.metric"}},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, ignoredOptions(&tc.cfg))
+		})
+	}
+
+	// parse() sets the daily-prewrite default for index and tagged, so a
+	// parsed config must not report it as ignored (Review Focus 5)
+	for _, typ := range []string{"index", "tagged"} {
+		t.Run("parsed"+typ, func(t *testing.T) {
+			var cfg Config
+			require.NoError(t, toml.Unmarshal([]byte(`type = "`+typ+`"`), &cfg))
+			require.NoError(t, cfg.Parse())
+
+			assert.Empty(t, ignoredOptions(&cfg))
+		})
+	}
+}
 
 func TestUploaderConfigDefaults(t *testing.T) {
 	t.Run("DefaultsApplied", func(t *testing.T) {

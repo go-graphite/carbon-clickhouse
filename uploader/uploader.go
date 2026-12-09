@@ -2,6 +2,7 @@ package uploader
 
 import (
 	"fmt"
+	"sort"
 	"time"
 
 	"github.com/lomik/zapwriter"
@@ -42,12 +43,11 @@ func New(path string, name string, config *Config, onFinished func(name string))
 		onFinished: onFinished,
 	}
 
-	if c.Type != "points" && c.Type != "points-reverse" && len(c.IgnoredPatterns) > 0 {
-		logger.Warn(fmt.Sprintf("IgnoredPatterns are supported for points and points-reverse only, not for %s", c.Type))
-	}
-
-	if c.Type != "tagged" && len(c.IgnoredTaggedMetrics) > 0 {
-		logger.Warn(fmt.Sprintf("IgnoredTaggedMetrics are supported for tagged only, not for %s", c.Type))
+	if ignored := ignoredOptions(&c); len(ignored) > 0 {
+		logger.Warn("options ignored by this uploader type",
+			zap.String("type", c.Type),
+			zap.Strings("options", ignored),
+		)
 	}
 
 	var res Uploader
@@ -72,4 +72,63 @@ func New(path string, name string, config *Config, onFinished func(name string))
 	}
 
 	return res, nil
+}
+
+// ignoredOptions returns the sorted names of config options that are set (bool
+// true, non-empty string/slice, non-nil *config.Duration) but not used by the
+// uploader type c.Type. "Set" is checked after Parse(), which gives
+// daily-prewrite a 1h default for index and tagged only.
+func ignoredOptions(c *Config) []string {
+	type option struct {
+		name string
+		set  bool
+		// types lists the uploader types that use this option
+		types []string
+	}
+
+	options := []option{
+		{"zero-timestamp", c.ZeroTimestamp, []string{"points", "points-reverse", "tagged"}},
+		{"disable-daily-index", c.DisableDailyIndex, []string{"index"}},
+		{"daily-prewrite", c.DailyPrewrite != nil, []string{"index", "tagged"}},
+		{"cache-ttl", c.CacheTTL != nil, []string{"index", "tagged", "tree", "series", "series-reverse"}},
+		{"hash", c.Hash != "", []string{"index", "tagged"}},
+		{"date", c.Date != "", []string{"tree", "index"}},
+		{"ignored-patterns", len(c.IgnoredPatterns) > 0, []string{"points", "points-reverse"}},
+		{"ignored-tagged-metrics", len(c.IgnoredTaggedMetrics) > 0, []string{"tagged"}},
+	}
+
+	var used []string
+	for _, o := range options {
+		if !o.set {
+			continue
+		}
+		for _, t := range o.types {
+			if t == c.Type {
+				used = append(used, o.name)
+				break
+			}
+		}
+	}
+
+	sort.Strings(used)
+
+	var ignored []string
+	for _, o := range options {
+		if !o.set {
+			continue
+		}
+		found := false
+		for _, name := range used {
+			if name == o.name {
+				found = true
+				break
+			}
+		}
+		if !found {
+			ignored = append(ignored, o.name)
+		}
+	}
+
+	sort.Strings(ignored)
+	return ignored
 }
