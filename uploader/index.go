@@ -177,8 +177,16 @@ LineLoop:
 		}
 
 		nameStr := unsafeString(name)
+		// With the daily index disabled all rows get the fixed treeDate, so
+		// key with it instead of the point's day: the key then no longer
+		// changes at midnight and each series' tree rows are not rewritten
+		// at the day change. (upstream #130)
+		keyDate := uint64(reader.Days())
+		if u.config.DisableDailyIndex {
+			keyDate = uint64(treeDate)
+		}
 		indexBuf.key.Reset()
-		indexBuf.key.WriteUint(uint64(reader.Days()), 10)
+		indexBuf.key.WriteUint(keyDate, 10)
 		indexBuf.key.WriteByte(':')
 		indexBuf.key.WriteString(hashFunc(nameStr))
 		key := indexBuf.key.String()

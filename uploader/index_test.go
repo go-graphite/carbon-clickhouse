@@ -252,16 +252,10 @@ func TestIndexParseFileDedupNoDaily(t *testing.T) {
 		{date: 42, level: TreeLevelOffset + 5, name: "carbon.agents.carbon-clickhouse.tcp.receiver."},
 		{date: 42, level: TreeLevelOffset + 4, name: "carbon.agents.carbon-clickhouse.tcp."},
 		{date: 42, level: ReverseTreeLevelOffset + 6, name: "errors.receiver.tcp.carbon-clickhouse.agents.carbon"},
-		// next day
-		// TODO (msaf1980): maybe can deduplicated, but not at now
-		{date: 42, level: TreeLevelOffset + 6, name: "carbon.agents.carbon-clickhouse.tcp.receiver.errors"},
-		{date: 42, level: ReverseTreeLevelOffset + 6, name: "errors.receiver.tcp.carbon-clickhouse.agents.carbon"},
 	}
-	// @TODO(msaf1980): may be 42 as date prefix ?
 	cacheMap := map[string]bool{
-		"18049:carbon.agents.carbon-clickhouse.tcp.receiver.errors": true,
-		"18049:carbon.agents.carbon-clickhouse.writer.writtenBytes": true,
-		"19237:carbon.agents.carbon-clickhouse.tcp.receiver.errors": true,
+		"42:carbon.agents.carbon-clickhouse.tcp.receiver.errors": true,
+		"42:carbon.agents.carbon-clickhouse.writer.writtenBytes": true,
 	}
 
 	filename, err := writeFile(points, config.CompAlgoNone, 0)
@@ -289,8 +283,8 @@ func TestIndexParseFileDedupNoDaily(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Index.parseFile() got error: %v", err)
 			}
-			if n != 3 {
-				t.Errorf("Index.parseFile() got %d, want %d", n, 3)
+			if n != 2 {
+				t.Errorf("Index.parseFile() got %d, want %d", n, 2)
 			}
 
 			records := make([]indexRecord, 0, len(wantIndexRecords))
@@ -474,6 +468,17 @@ func TestIndexParseFile(t *testing.T) {
 		}
 		defer os.Remove(filename)
 
+		wantCacheMap := cacheMap
+		if tt.disableDailyIndex {
+			// With disable-daily-index the cache key uses the fixed tree date
+			// instead of the point's day, so it never changes at midnight.
+			wantCacheMap = make(map[string]bool, len(cacheMap))
+			for k := range cacheMap {
+				_, path, _ := strings.Cut(k, ":")
+				wantCacheMap[strconv.Itoa(DefaultTreeDate)+":"+path] = true
+			}
+		}
+
 		base := &Base{
 			queue:   make(chan string, 1024),
 			inQueue: make(map[string]bool),
@@ -495,13 +500,13 @@ func TestIndexParseFile(t *testing.T) {
 				if n != wantPoints {
 					t.Errorf("Index.parseFile() got %d, want %d", n, wantPoints)
 				}
-				for v := range cacheMap {
+				for v := range wantCacheMap {
 					if !newSeries[v] {
 						t.Errorf("Index.parseFile() got\n- map[%s]", v)
 					}
 				}
 				for v := range newSeries {
-					if _, exist := cacheMap[v]; !exist {
+					if _, exist := wantCacheMap[v]; !exist {
 						t.Errorf("Index.parseFile() got\n+ map[%s]", v)
 					}
 				}
