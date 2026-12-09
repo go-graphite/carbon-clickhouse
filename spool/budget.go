@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,6 +26,12 @@ const (
 
 // FreeSpaceFunc returns the free space in bytes on the filesystem containing path.
 type FreeSpaceFunc func(path string) (free uint64, err error)
+
+// InProgressFunc reports whether the spool file at the given full path is
+// currently being written by the writer. It is consulted with the joined
+// full path filepath.Join(budgetPath, fileName), the same format the writer
+// keys its inProgress map by.
+type InProgressFunc func(path string) bool
 
 // Config controls the spool budget.
 type Config struct {
@@ -51,10 +58,11 @@ type Budget struct {
 	freeBytes atomic.Uint64 // last known free space
 	accepting atomic.Bool   // mirror of the state guarded by mu
 
-	mu      sync.Mutex
-	forced  bool          // paused by ENOSPC/EDQUOT, cleared only by a resume-condition Evaluate
-	pauses  int           // transitions to paused since last Stat
-	changed chan struct{} // closed on the next Accepting flip, then replaced
+	mu           sync.Mutex
+	forced       bool           // paused by ENOSPC/EDQUOT, cleared only by a resume-condition Evaluate
+	pauses       int            // transitions to paused since last Stat
+	changed      chan struct{}  // closed on the next Accepting flip, then replaced
+	inProgressFn InProgressFunc // consulted by Resync; nil disables the skip
 }
 
 func NewBudget(path string, cfg Config, free FreeSpaceFunc) *Budget {
@@ -143,8 +151,21 @@ func (b *Budget) ReportWriteError(err error) {
 	b.mu.Unlock()
 }
 
+// SetInProgress registers a predicate that Resync consults with the full
+// file path of every top-level "default.*" candidate; files for which it
+// returns true are excluded from the resync total (they are accounted
+// incrementally by the writer's Add on rotation, so including them here
+// would double-count the chunk being written). nil disables it. Safe to
+// call while the budget loop runs (guarded by b.mu, like forced/pauses).
+func (b *Budget) SetInProgress(fn InProgressFunc) {
+	b.mu.Lock()
+	b.inProgressFn = fn
+	b.mu.Unlock()
+}
+
 // Resync sums the size of top-level "default.*" regular files in path and
-// replaces the tracked spool size with it.
+// replaces the tracked spool size with it. Files reported in progress by the
+// registered InProgressFunc are skipped.
 func (b *Budget) Resync() error {
 	entries, err := os.ReadDir(b.path)
 	if err != nil {
@@ -154,6 +175,13 @@ func (b *Budget) Resync() error {
 	var total int64
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.HasPrefix(entry.Name(), "default.") {
+			continue
+		}
+		full := filepath.Join(b.path, entry.Name())
+		b.mu.Lock()
+		fn := b.inProgressFn
+		b.mu.Unlock()
+		if fn != nil && fn(full) {
 			continue
 		}
 		info, err := entry.Info()

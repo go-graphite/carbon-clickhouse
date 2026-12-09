@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
+	"sort"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -130,6 +132,58 @@ func TestBudgetResync(t *testing.T) {
 
 	m := collectStat(b)
 	assert.Equal(t, float64(30), m["size"], "only top-level default.* regular files count")
+}
+
+func TestBudgetResyncSkipsInProgress(t *testing.T) {
+	dir := t.TempDir()
+	writeNBytes(t, filepath.Join(dir, "default.1"), 10)
+	writeNBytes(t, filepath.Join(dir, "default.2"), 20)
+
+	b := NewBudget(dir, Config{}, newFakeFree(1<<30).fn)
+
+	var got []string
+	b.SetInProgress(func(p string) bool {
+		got = append(got, p)
+		return p == filepath.Join(dir, "default.1")
+	})
+	require.NoError(t, b.Resync())
+
+	assert.Equal(t, float64(20), collectStat(b)["size"], "the in-progress chunk must not be counted")
+	sort.Strings(got)
+	assert.Equal(t, []string{
+		filepath.Join(dir, "default.1"),
+		filepath.Join(dir, "default.2"),
+	}, got, "Resync must consult the predicate with the full joined path")
+
+	// Clearing the predicate counts the file again.
+	b.SetInProgress(nil)
+	require.NoError(t, b.Resync())
+	assert.Equal(t, float64(30), collectStat(b)["size"])
+}
+
+// TestBudgetResyncInProgressPathFormat pins the path contract between the
+// writer and the budget: the writer keys inProgress by path.Join(w.path,
+// name), Resync passes filepath.Join(b.path, name). The two must produce
+// identical strings even for a data path configured with a trailing slash,
+// otherwise the skip would never match and the double-count survives.
+func TestBudgetResyncInProgressPathFormat(t *testing.T) {
+	raw := t.TempDir() + string(os.PathSeparator) // trailing slash
+
+	// Cross-check the two Join flavors on the configured path itself.
+	assert.Equal(t, path.Join(raw, "default.1"), filepath.Join(raw, "default.1"),
+		"path.Join and filepath.Join must agree on the configured data path")
+
+	writeNBytes(t, filepath.Join(raw, "default.1"), 10)
+	writeNBytes(t, filepath.Join(raw, "default.2"), 20)
+
+	b := NewBudget(raw, Config{}, newFakeFree(1<<30).fn)
+
+	clean := filepath.Join(raw, "default.1")
+	b.SetInProgress(func(p string) bool { return p == clean })
+	require.NoError(t, b.Resync())
+
+	assert.Equal(t, float64(20), collectStat(b)["size"],
+		"a trailing-slash data path must not defeat the in-progress skip")
 }
 
 func TestBudgetStartsPausedWhenDiskLow(t *testing.T) {
