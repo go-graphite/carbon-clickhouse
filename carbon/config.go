@@ -3,7 +3,7 @@ package carbon
 import (
 	"bytes"
 	"fmt"
-	"io/ioutil"
+	"os"
 	"regexp"
 	"strings"
 	"time"
@@ -138,7 +138,7 @@ func NewConfig() *Config {
 			AutoInterval: config.NewChunkAutoInterval(),
 			CompAlgo:     &config.Compression{CompAlgo: config.CompAlgoNone},
 			CompLevel:    0,
-			MaxSize:      0,      // 0 = unlimited spool
+			MaxSize:      0,       // 0 = unlimited spool
 			MinFree:      1 << 30, // keep at least 1g free on the spool partition
 		},
 		Udp: udpConfig{
@@ -206,8 +206,8 @@ func NewLoggingConfig() zapwriter.Config {
 	return cfg
 }
 
-// PrintConfig ...
-func PrintDefaultConfig() error {
+// DefaultConfigTOML renders the built-in default configuration as TOML.
+func DefaultConfigTOML() ([]byte, error) {
 	cfg := NewConfig()
 	buf := new(bytes.Buffer)
 
@@ -248,10 +248,20 @@ func PrintDefaultConfig() error {
 	encoder.Indent = ""
 
 	if err := encoder.Encode(cfg); err != nil {
+		return nil, err
+	}
+
+	return buf.Bytes(), nil
+}
+
+// PrintConfig ...
+func PrintDefaultConfig() error {
+	data, err := DefaultConfigTOML()
+	if err != nil {
 		return err
 	}
 
-	fmt.Print(buf.String())
+	fmt.Print(string(data))
 	return nil
 }
 
@@ -261,7 +271,7 @@ func ReadConfig(filename string, exactConfig bool) (*Config, error) {
 
 	cfg := NewConfig()
 	if filename != "" {
-		b, err := ioutil.ReadFile(filename)
+		b, err := os.ReadFile(filename)
 		if err != nil {
 			return nil, err
 		}

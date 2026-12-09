@@ -1,7 +1,6 @@
 package writer
 
 import (
-	"io/ioutil"
 	"os"
 	"path/filepath"
 	"strings"
@@ -43,7 +42,7 @@ func Link(filename string, tables []string) error {
 }
 
 func (w *Writer) LinkAll() error {
-	flist, err := ioutil.ReadDir(w.path)
+	flist, err := os.ReadDir(w.path)
 	if err != nil {
 		w.logger.Error("ReadDir failed", zap.Error(err))
 		return err

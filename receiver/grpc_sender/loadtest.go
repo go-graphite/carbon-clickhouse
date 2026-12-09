@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 
 	pb "github.com/lomik/carbon-clickhouse/grpc"
 )
@@ -58,7 +59,7 @@ func main() {
 	// }
 	// defer conn.Close()
 
-	conn, err := grpc.Dial("127.0.0.1:2005", grpc.WithInsecure())
+	conn, err := grpc.NewClient("127.0.0.1:2005", grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
 		log.Fatalf("did not connect: %v", err)
 	}
