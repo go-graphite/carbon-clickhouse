@@ -58,9 +58,10 @@ v4 reader reads v2 output; but this must be proven with a test, not assumed.
   the constructor leaves). Replace the `lz4Header` field with a prebuilt
   `[]lz4.Option`. v4 defaults are `Block4Mb` + **checksum on**; the plan keeps
   v2's byte shape explicitly: `BlockSizeOption(Block4Mb)`,
-  `ChecksumOption(false)`, `CompressionLevelOption(level)`. *(my call: keeps
-  new frames header-identical to v2 output, no per-block CRC cost; v4 readers
-  handle either)*.
+  `CompressionLevelOption(level)`, and NO `ChecksumOption` — v4's default
+  content checksum ON matches v2, which wrote a content checksum
+  (`Header.NoChecksum == false`). *(reviewer amendment: integrity of spool files
+  matters after disk-full truncations)*.
 - `lz4.Extension` does not exist in v4 → single source of truth
   `RowBinary.Lz4Extension = ".lz4"`, used by the reader and the writer.
 - `compWriter` interface (`Write/Flush/Close`) is unchanged; `*lz4.Writer`

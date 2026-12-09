@@ -52,13 +52,14 @@
   if err := lz4w.Apply(w.lz4Options...); err != nil { /* treat like a chunk-open failure: log, continue OpenLoop */ }
   // lz4Options = []lz4.Option{
   //     lz4.BlockSizeOption(lz4.Block4Mb),
-  //     lz4.ChecksumOption(false),        // v2 wrote no block checksums; keep frame flags identical
+  //     // no ChecksumOption: v4's default (frame/content checksum ON) matches v2, whose
+  //     // Header.NoChecksum=false wrote a content checksum (reviewer amendment)
   //     lz4.CompressionLevelOption(lz4CompressionLevel(compLevel)),
   // }
   ```
   An `Apply` error is only possible for programmer errors (options are pre-validated by clamping); it is handled inside the existing `OpenLoop` retry, same as a file-open error.
 - Reader (`helper/RowBinary/reader.go`): `rdr = lz4.NewReader(fd)` unchanged in shape, new import; suffix check uses `Lz4Extension`. `compWriter` interface (`Write/Flush/Close`) is unchanged — v4 `*lz4.Writer` satisfies it.
-- `uploader/write_test.go` `writeFile`: same options inside the test (`BlockSizeOption(Block4Mb)`, `ChecksumOption(false)`, level via a 4-line local copy of the clamp: `0 → Fast`, else `min(max(n,1),9)` mapped to `Level1..Level9`; no log needed in a test helper). Signature of `writeFile` unchanged.
+- `uploader/write_test.go` `writeFile`: same options inside the test (`BlockSizeOption(Block4Mb)`, default checksum, level via a 4-line local copy of the clamp: `0 → Fast`, else `min(max(n,1),9)` mapped to `Level1..Level9`; no log needed in a test helper). Signature of `writeFile` unchanged.
 - Fixture generator (`testdata/genlz4v2/main.go`, `//go:build ignore`): a v2 writer with exactly the old default header — `lz4.Header{BlockMaxSize: 4 << 20, CompressionLevel: 0}` — wrapping `testdata/lz4_v2_fixture.lz4`; writes 3 records via `RowBinary.WriteBuffer.WriteGraphitePoint` with `now := uint32(1559465760)`, points `("a.b", 1.5)`, `("c.d", 2.5)`, `("e.f", 3.5)`, timestamps `now`, `now+1`, `now+2`, version = timestamp, date field `RowBinary.TimestampToDays(ts)` per record. `Close()` the writer (frame trailer must be present, or the file is truncated — the reader must see exactly 3 records then EOF).
 
 - [ ] **Step 1: Generate the fixture BEFORE touching go.mod.** Write `helper/RowBinary/testdata/genlz4v2/main.go` against the still-v2 module, run `GOFLAGS=-mod=mod go run helper/RowBinary/testdata/genlz4v2/main.go helper/RowBinary/testdata/lz4_v2_fixture.lz4`, and sanity-check with the current (v2) reader that it yields the 3 records (`go test -run XXX helper/RowBinary` compiles; a quick manual check or the Step 3 test — which passes even at this point — both fine). Sanity-check the file is a valid LZ4 frame (`xxd | head -1` shows magic `04 22 4D 18`). Add a header comment in the generator: how to regenerate, and that the fixture must never be rewritten.
