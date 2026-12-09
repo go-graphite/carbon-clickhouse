@@ -14,23 +14,27 @@ import (
 )
 
 type Config struct {
-	Type                 string              `toml:"type"`  // points, series, points-reverse, series-reverse
-	TableName            string              `toml:"table"` // keep empty for same as key
-	Timeout              *config.Duration    `toml:"timeout"`
-	Date                 string              `toml:"date"` // for tree table
-	TreeDate             time.Time           `toml:"-"`
-	ZeroTimestamp        bool                `toml:"zero-timestamp"` // for points, points-reverse tables
-	TLS                  *config.TLS         `toml:"tls"`            // for secure connection to uploader
-	Threads              int                 `toml:"threads"`
-	URL                  string              `toml:"url"`
-	CacheTTL             *config.Duration    `toml:"cache-ttl"`
-	IgnoredPatterns      []string            `toml:"ignored-patterns,omitempty"` // points, points-reverse
-	CompressData         bool                `toml:"compress-data"`              // compress data while sending to clickhouse
-	IgnoredTaggedMetrics []string            `toml:"ignored-tagged-metrics"`     // for tagged table; create only `__name__` tag for these metrics and ignore others
-	Hash                 string              `toml:"hash"`                       // in index uploader store hash in memory instead of full metric
-	DisableDailyIndex    bool                `toml:"disable-daily-index"`        // do not calculate and upload daily index to ClickHouse
-	hashFunc             func(string) string `toml:"-"`
-	client               *http.Client        `toml:"-"`
+	Type                 string           `toml:"type"`  // points, series, points-reverse, series-reverse
+	TableName            string           `toml:"table"` // keep empty for same as key
+	Timeout              *config.Duration `toml:"timeout"`
+	Date                 string           `toml:"date"` // for tree table
+	TreeDate             time.Time        `toml:"-"`
+	ZeroTimestamp        bool             `toml:"zero-timestamp"` // for points, points-reverse tables
+	TLS                  *config.TLS      `toml:"tls"`            // for secure connection to uploader
+	Threads              int              `toml:"threads"`
+	URL                  string           `toml:"url"`
+	CacheTTL             *config.Duration `toml:"cache-ttl"`
+	IgnoredPatterns      []string         `toml:"ignored-patterns,omitempty"` // points, points-reverse
+	CompressData         bool             `toml:"compress-data"`              // compress data while sending to clickhouse
+	IgnoredTaggedMetrics []string         `toml:"ignored-tagged-metrics"`     // for tagged table; create only `__name__` tag for these metrics and ignore others
+	Hash                 string           `toml:"hash"`                       // in index uploader store hash in memory instead of full metric
+	DisableDailyIndex    bool             `toml:"disable-daily-index"`        // do not calculate and upload daily index to ClickHouse
+	MaxFilesPerInsert    int              `toml:"max-files-per-insert"`       // max files combined into one INSERT; 1 disables batching (default 100)
+	MaxBytesPerInsert    config.Size      `toml:"max-bytes-per-insert"`       // max input spool bytes combined into one INSERT (default 256m)
+	// *bool because TOML cannot tell an absent key from an explicit false
+	InsertDeduplicationToken *bool               `toml:"insert-deduplication-token"` // send insert_deduplication_token with every INSERT (default true)
+	hashFunc                 func(string) string `toml:"-"`
+	client                   *http.Client        `toml:"-"`
 }
 
 func (cfg *Config) Parse() error {
@@ -45,6 +49,19 @@ func (cfg *Config) Parse() error {
 
 	if cfg.Timeout == nil {
 		cfg.Timeout = &config.Duration{Duration: time.Minute}
+	}
+
+	if cfg.MaxFilesPerInsert <= 0 {
+		cfg.MaxFilesPerInsert = 100
+	}
+
+	if cfg.MaxBytesPerInsert <= 0 {
+		cfg.MaxBytesPerInsert = config.Size(256 << 20)
+	}
+
+	if cfg.InsertDeduplicationToken == nil {
+		enabled := true
+		cfg.InsertDeduplicationToken = &enabled
 	}
 
 	var known bool

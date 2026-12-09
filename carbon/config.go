@@ -219,15 +219,20 @@ func DefaultConfigTOML() ([]byte, error) {
 		cfg.Logging = append(cfg.Logging, NewLoggingConfig())
 	}
 
+	dedupToken := true
+
 	cfg.Upload = map[string]*uploader.Config{
 		"graphite": &uploader.Config{
 			Type: "points",
 			Timeout: &config.Duration{
 				Duration: time.Minute,
 			},
-			Threads:   1,
-			TableName: "graphite",
-			URL:       "http://localhost:8123/",
+			Threads:                  1,
+			TableName:                "graphite",
+			URL:                      "http://localhost:8123/",
+			MaxFilesPerInsert:        100,
+			MaxBytesPerInsert:        config.Size(256 << 20),
+			InsertDeduplicationToken: &dedupToken,
 		},
 		"graphite_tree": &uploader.Config{
 			Type: "tree",
@@ -237,10 +242,13 @@ func DefaultConfigTOML() ([]byte, error) {
 			CacheTTL: &config.Duration{
 				Duration: 12 * time.Hour,
 			},
-			Threads:   1,
-			TableName: "graphite_tree",
-			URL:       "http://localhost:8123/",
-			Date:      "",
+			Threads:                  1,
+			TableName:                "graphite_tree",
+			URL:                      "http://localhost:8123/",
+			Date:                     "",
+			MaxFilesPerInsert:        100,
+			MaxBytesPerInsert:        config.Size(256 << 20),
+			InsertDeduplicationToken: &dedupToken,
 		},
 	}
 
