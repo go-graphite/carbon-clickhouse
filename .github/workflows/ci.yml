@@ -212,7 +212,8 @@ jobs:
           carbon-clickhouse -version
           test -f /usr/lib/systemd/system/carbon-clickhouse.service
           test -f /etc/logrotate.d/carbon-clickhouse
-          test -f /usr/share/doc/carbon-clickhouse/LICENSE
+          # minimal Ubuntu images drop /usr/share/doc on install: check the manifest
+          if [ "${{ matrix.kind }}" = deb ]; then dpkg -L carbon-clickhouse; else rpm -ql carbon-clickhouse; fi | grep -qx /usr/share/doc/carbon-clickhouse/LICENSE
           carbon-clickhouse -check-config -config /etc/carbon-clickhouse/carbon-clickhouse.conf
           # the shipped config is the default one
           carbon-clickhouse -config-print-default | diff -u - /etc/carbon-clickhouse/carbon-clickhouse.conf
