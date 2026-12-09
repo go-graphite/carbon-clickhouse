@@ -213,6 +213,7 @@ func (app *App) Start() (err error) {
 		conf.Data.CompLevel,
 		uploaders,
 		nil,
+		nil, // spool.Budget is wired in as space accounting later
 	)
 	app.Writer.Start()
 	/* WRITER end */

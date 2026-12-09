@@ -19,10 +19,26 @@ import (
 	"go.uber.org/zap"
 )
 
+// cleanupInterval is how often the self-healing spool sweep runs.
+const cleanupInterval = 10 * time.Second
+
 type compWriter interface {
 	Write([]byte) (int, error)
 	Flush() error
 	Close() error
+}
+
+// SpaceAccounting tracks how much of the spool directory is in use. It is
+// implemented by *spool.Budget; the interface is declared here so the writer
+// package does not depend on spool. All calls are guarded against a nil
+// SpaceAccounting by the writer.
+type SpaceAccounting interface {
+	// Add accounts n bytes as in use (a chunk file was closed on disk).
+	Add(n int64)
+	// Release stops accounting n bytes (a chunk file was removed from disk).
+	Release(n int64)
+	// ReportWriteError reports a write or flush error, e.g. ENOSPC or EDQUOT.
+	ReportWriteError(err error)
 }
 
 // Writer dumps all received data in prepared for clickhouse format
@@ -33,6 +49,7 @@ type Writer struct {
 		writtenBytes  uint32
 		unhandled     uint32
 		chunkInterval uint32
+		writeErrors   uint32
 	}
 	inputChan    chan *RowBinary.WriteBuffer
 	path         string
@@ -45,9 +62,14 @@ type Writer struct {
 	logger       *zap.Logger
 	uploaders    []string
 	onFinish     func(string) error
+	acct         SpaceAccounting
+
+	// failWrites is a test hook: when non-nil, writes and idle flushes fail
+	// with the stored error before touching the output buffer.
+	failWrites atomic.Pointer[error]
 }
 
-func New(in chan *RowBinary.WriteBuffer, path string, switchSize int64, autoInterval *config.ChunkAutoInterval, compAlgo config.CompAlgo, compLevel int, uploaders []string, onFinish func(string) error) *Writer {
+func New(in chan *RowBinary.WriteBuffer, path string, switchSize int64, autoInterval *config.ChunkAutoInterval, compAlgo config.CompAlgo, compLevel int, uploaders []string, onFinish func(string) error, acct SpaceAccounting) *Writer {
 	finishCallback := func(fn string) error {
 		if err := Link(fn, uploaders); err != nil {
 			return err
@@ -71,6 +93,7 @@ func New(in chan *RowBinary.WriteBuffer, path string, switchSize int64, autoInte
 		logger:       zapwriter.Logger("writer"),
 		uploaders:    uploaders,
 		onFinish:     finishCallback,
+		acct:         acct,
 	}
 
 	switch compAlgo {
@@ -106,6 +129,7 @@ func (w *Writer) Stat(send func(metric string, value float64)) {
 
 	send("unhandled", float64(atomic.LoadUint32(&w.stat.unhandled)))
 	send("chunkInterval_s", float64(atomic.LoadUint32(&w.stat.chunkInterval)))
+	send("writeErrors", float64(atomic.LoadUint32(&w.stat.writeErrors)))
 }
 
 func (w *Writer) IsInProgress(filename string) bool {
@@ -123,11 +147,49 @@ func (w *Writer) worker(ctx context.Context) {
 	var size int64
 	var start time.Time
 	var chunkInterval time.Duration
+	var broken bool    // current chunk hit a write/flush error; rotate on next tick
+	var errLogged bool // log at most one write error per chunk
 
 	cwrClose := func() {
 		if cwr != nil {
 			if err := cwr.Close(); err != nil {
 				w.logger.Error("CompWriter close failed", zap.Error(err))
+			}
+		}
+	}
+
+	// reportWriteError counts a write/flush error, reports it to the space
+	// accounting and abandons the current chunk: bufio.Writer keeps a sticky
+	// error, so the chunk must be rotated even if its interval has not
+	// elapsed yet.
+	reportWriteError := func(err error) {
+		atomic.AddUint32(&w.stat.writeErrors, 1)
+		if w.acct != nil {
+			w.acct.ReportWriteError(err)
+		}
+		if !errLogged {
+			errLogged = true
+			w.logger.Error("chunk write failed, abandoning chunk", zap.String("filename", fn), zap.Error(err))
+		}
+		broken = true
+	}
+
+	// closeChunk closes the current chunk and accounts its on-disk size
+	// before the onFinish callback is invoked for it.
+	closeChunk := func() {
+		if out == nil {
+			return
+		}
+
+		outBuf.Flush()
+		cwrClose()
+		out.Close()
+
+		if w.acct != nil {
+			if fi, err := os.Stat(fn); err == nil {
+				w.acct.Add(fi.Size())
+			} else {
+				w.logger.Warn("stat of closed chunk failed", zap.String("filename", fn), zap.Error(err))
 			}
 		}
 	}
@@ -157,16 +219,14 @@ func (w *Writer) worker(ctx context.Context) {
 				}
 
 				chunkInterval = now.Sub(start)
-				if chunkInterval < interval {
+				if chunkInterval < interval && !broken {
 					return
 				}
 			} else {
 				chunkInterval = time.Since(start)
 			}
 
-			outBuf.Flush()
-			cwrClose()
-			out.Close()
+			closeChunk()
 
 			w.logger.Info("chunk switched", zap.String("filename", fn), zap.Int64("size", size), zap.Float64("time", float64(chunkInterval.Nanoseconds())/1000000000.0))
 
@@ -174,6 +234,8 @@ func (w *Writer) worker(ctx context.Context) {
 			cwr = nil
 			outBuf = nil
 			size = 0
+			broken = false
+			errLogged = false
 		}
 
 		var err error
@@ -185,8 +247,7 @@ func (w *Writer) worker(ctx context.Context) {
 					return
 				}
 
-				err = w.onFinish(filename)
-				if err != nil {
+				if err := w.onFinish(filename); err != nil {
 					w.logger.Error("onFinish callback failed", zap.String("filename", filename), zap.Error(err))
 				}
 			}(fn)
@@ -263,22 +324,28 @@ func (w *Writer) worker(ctx context.Context) {
 	}()
 
 	write := func(b *RowBinary.WriteBuffer) {
-		_, err := outBuf.Write(b.Body[:b.Used])
-		if b.ConfirmRequired() {
-			if err != nil {
-				b.Fail(err)
-			} else {
-				err := outBuf.Flush()
-				if err != nil {
-					b.Fail(err)
-				} else {
-					b.Confirm()
-				}
+		var err error
+		if e := w.failWrites.Load(); e != nil {
+			err = *e
+		} else {
+			_, err = outBuf.Write(b.Body[:b.Used])
+			if err == nil && b.ConfirmRequired() {
+				err = outBuf.Flush()
 			}
 		}
-		// @TODO: log error?
-		size += int64(b.Used)
-		atomic.AddUint32(&w.stat.writtenBytes, uint32(b.Used))
+
+		if err != nil {
+			reportWriteError(err)
+			if b.ConfirmRequired() {
+				b.Fail(err)
+			}
+		} else {
+			if b.ConfirmRequired() {
+				b.Confirm()
+			}
+			size += int64(b.Used)
+			atomic.AddUint32(&w.stat.writtenBytes, uint32(b.Used))
+		}
 		b.Release()
 	}
 
@@ -291,11 +358,17 @@ func (w *Writer) worker(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		default: // outBuf flush if nothing received
-			outBuf.Flush()
+			if e := w.failWrites.Load(); e != nil {
+				reportWriteError(*e)
+			} else {
+				if err := outBuf.Flush(); err != nil {
+					reportWriteError(err)
+				}
 
-			if cwr != nil {
-				if err := cwr.Flush(); err != nil {
-					w.logger.Error("CompWriter Flush() failed", zap.Error(err))
+				if cwr != nil {
+					if err := cwr.Flush(); err != nil {
+						reportWriteError(err)
+					}
 				}
 			}
 
@@ -312,7 +385,7 @@ func (w *Writer) worker(ctx context.Context) {
 }
 
 func (w *Writer) cleaner(ctx context.Context) {
-	ticker := time.NewTicker(w.autoInterval.GetDefault())
+	ticker := time.NewTicker(cleanupInterval)
 	defer ticker.Stop()
 
 	for {
