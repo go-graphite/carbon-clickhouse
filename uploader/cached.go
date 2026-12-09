@@ -160,7 +160,9 @@ Loop:
 	}
 
 	// commit new series, once the whole batch succeeded
-	u.existsCache.Merge(newSeries, startTime.Unix())
+	// entries inserted together expire spread over the last 10% of
+	// cache-ttl instead of all in the same minute (upstream #130)
+	u.existsCache.Merge(newSeries, startTime.Unix(), int64(u.config.CacheTTL.Value()/time.Second/10))
 
 	return survivors, n, nil
 }
