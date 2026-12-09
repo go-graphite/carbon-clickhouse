@@ -18,6 +18,7 @@ import (
 
 const (
 	MetricEndpointLocal = "local"
+	MetricEndpointNone  = "none"
 )
 
 type commonConfig struct {
