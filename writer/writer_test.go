@@ -231,6 +231,117 @@ func TestRotationReportsSize(t *testing.T) {
 	require.Equal(t, 2, files)
 }
 
+// TestWriteErrorAccountedOncePerChunk pins the per-chunk error accounting: a
+// burst of confirm-required buffers landing on a chunk whose writes fail is
+// counted and reported exactly once (one writeErrors bump, one
+// ReportWriteError), every buffer's confirm fails with the stored error, and
+// after the broken chunk rotates on the next tick a fresh buffer confirms
+// while the counts stay at 1. Pre-loading the burst before Start() removes
+// the race between "send" and the 100 ms rotation tick: the drain cannot
+// straddle a rotation.
+func TestWriteErrorAccountedOncePerChunk(t *testing.T) {
+	dir := t.TempDir()
+	acct := &fakeAcct{}
+	in := make(chan *RowBinary.WriteBuffer, 8)
+	w := New(in, dir, 0, newAutoInterval(time.Hour), config.CompAlgoNone, 0, []string{"graphite"}, nil, acct)
+
+	const burst = 5
+	var bufs sync.WaitGroup // each GetWriterBufferWithConfirm Add(1)s it
+	errChans := make([]chan error, burst)
+	for i := 0; i < burst; i++ {
+		errChan := make(chan error, 1)
+		errChans[i] = errChan
+		b := RowBinary.GetWriterBufferWithConfirm(&bufs, errChan)
+		b.Write([]byte("data"))
+		in <- b
+	}
+
+	// Arm the hook before Start so the very first write on the first chunk
+	// fails with the injected error.
+	var enospc error = syscall.ENOSPC
+	w.failWrites.Store(&enospc)
+
+	require.NoError(t, w.Start())
+	defer w.Stop()
+
+	// The whole burst must confirm-or-fail well within the first tick.
+	done := make(chan struct{})
+	go func() {
+		bufs.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("burst buffers were never confirmed nor failed")
+	}
+	for i, errChan := range errChans {
+		select {
+		case err := <-errChan:
+			require.ErrorIs(t, err, syscall.ENOSPC, "buffer %d", i)
+		default:
+			t.Fatalf("buffer %d never failed with the injected error", i)
+		}
+	}
+
+	// Exactly one count and exactly one report for the whole burst.
+	stats := map[string]float64{}
+	w.Stat(func(metric string, value float64) { stats[metric] = value })
+	require.Equal(t, float64(1), stats["writeErrors"], "a broken chunk must be counted exactly once")
+	reported := acct.writeErrors()
+	require.Len(t, reported, 1, "ReportWriteError must fire exactly once per broken chunk")
+	require.ErrorIs(t, reported[0], syscall.ENOSPC)
+
+	// Clear the hook. The drain above involves no sleeps, so this happens
+	// far within the first 100 ms tick window, before the broken chunk
+	// rotates: the fresh chunk must not fail on a stale hook.
+	w.failWrites.Store(nil)
+
+	before := inProgressNames(w)
+	require.Len(t, before, 1)
+	var current []string
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		current = inProgressNames(w)
+		if (len(current) == 1 && current[0] != before[0]) || !time.Now().Before(deadline) {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	require.Len(t, current, 1)
+	require.NotEqual(t, before[0], current[0], "broken chunk was not rotated on the tick")
+
+	var wg2 sync.WaitGroup
+	errChan2 := make(chan error, 1)
+	b2 := RowBinary.GetWriterBufferWithConfirm(&wg2, errChan2)
+	b2.Write([]byte("more"))
+	in <- b2
+
+	wg2Done := make(chan struct{})
+	go func() {
+		wg2.Wait()
+		close(wg2Done)
+	}()
+	select {
+	case <-wg2Done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("buffer after rotation was not confirmed in time")
+	}
+	select {
+	case err := <-errChan2:
+		t.Fatalf("buffer after rotation failed instead of confirming: %v", err)
+	default:
+	}
+
+	// No further failure happened, and the post-rotation write landed.
+	stats = map[string]float64{}
+	w.Stat(func(metric string, value float64) { stats[metric] = value })
+	require.Equal(t, float64(1), stats["writeErrors"], "writeErrors must stay at 1 across rotation")
+	reported = acct.writeErrors()
+	require.Len(t, reported, 1)
+	require.Greater(t, stats["writtenBytes"], float64(0), "post-rotation chunk must account written bytes")
+}
+
 func TestWriterFailsConfirmOnWriteError(t *testing.T) {
 	dir := t.TempDir()
 	acct := &fakeAcct{}

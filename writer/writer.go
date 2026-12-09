@@ -192,8 +192,9 @@ func (w *Writer) worker(ctx context.Context) {
 	var size int64
 	var start time.Time
 	var chunkInterval time.Duration
-	var broken bool    // current chunk hit a write/flush error; rotate on next tick
-	var errLogged bool // log at most one write error per chunk
+	var broken bool     // current chunk hit a write/flush error; rotate on next tick
+	var errLogged bool  // log at most one write error per chunk
+	var brokenErr error // first error that broke the current chunk
 
 	cwrClose := func() {
 		if cwr != nil {
@@ -204,10 +205,16 @@ func (w *Writer) worker(ctx context.Context) {
 	}
 
 	// reportWriteError counts a write/flush error, reports it to the space
-	// accounting and abandons the current chunk: bufio.Writer keeps a sticky
-	// error, so the chunk must be rotated even if its interval has not
-	// elapsed yet.
+	// accounting and abandons the current chunk. A chunk that is already
+	// broken is a no-op: one genuinely failed write/flush call == exactly
+	// one count and one report, and buffers arriving afterwards are failed
+	// with the stored error instead of retrying I/O on a dead chunk.
 	reportWriteError := func(err error) {
+		if broken {
+			return
+		}
+		broken = true
+		brokenErr = err
 		atomic.AddUint32(&w.stat.writeErrors, 1)
 		if w.acct != nil {
 			w.acct.ReportWriteError(err)
@@ -216,7 +223,6 @@ func (w *Writer) worker(ctx context.Context) {
 			errLogged = true
 			w.logger.Error("chunk write failed, abandoning chunk", zap.String("filename", fn), zap.Error(err))
 		}
-		broken = true
 	}
 
 	// closeChunk closes the current chunk and accounts its on-disk size
@@ -281,6 +287,7 @@ func (w *Writer) worker(ctx context.Context) {
 			size = 0
 			broken = false
 			errLogged = false
+			brokenErr = nil
 		}
 
 		var err error
@@ -387,6 +394,17 @@ func (w *Writer) worker(ctx context.Context) {
 	}()
 
 	write := func(b *RowBinary.WriteBuffer) {
+		if broken {
+			// The chunk is dead: do not retry I/O on it and do not count
+			// another error (the failure was counted when it broke). Fail
+			// confirm-required buffers with the stored error and release.
+			if b.ConfirmRequired() {
+				b.Fail(brokenErr)
+			}
+			b.Release()
+			return
+		}
+
 		var err error
 		if e := w.failWrites.Load(); e != nil {
 			err = *e
@@ -421,16 +439,22 @@ func (w *Writer) worker(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		default: // outBuf flush if nothing received
-			if e := w.failWrites.Load(); e != nil {
-				reportWriteError(*e)
-			} else {
-				if err := outBuf.Flush(); err != nil {
-					reportWriteError(err)
-				}
-
-				if cwr != nil {
-					if err := cwr.Flush(); err != nil {
+			// A broken chunk is not flushed again (bufio keeps a sticky
+			// error, so every pass would re-report); the buffered ticker
+			// still rotates the chunk via the select below on the next
+			// tick, so nothing is skipped but the retry I/O.
+			if !broken {
+				if e := w.failWrites.Load(); e != nil {
+					reportWriteError(*e)
+				} else {
+					if err := outBuf.Flush(); err != nil {
 						reportWriteError(err)
+					}
+
+					if cwr != nil {
+						if err := cwr.Flush(); err != nil {
+							reportWriteError(err)
+						}
 					}
 				}
 			}
