@@ -101,6 +101,100 @@ func TestTCPLongLine(t *testing.T) {
 	}
 }
 
+// TestTCPLongLineThenEOF sends 300 KB (more than the 256 KB receive buffer)
+// without a newline and closes the write side. The drain loop must stop on
+// EOF: the connection handler returns, the drop is counted once, nothing is
+// forwarded, and the receiver keeps serving the next connection.
+func TestTCPLongLineThenEOF(t *testing.T) {
+	writeChan := make(chan *RowBinary.WriteBuffer, 8)
+	address, err := tests.GetFreeTCPPort("")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tcp, err := New(
+		"tcp://"+address,
+		tags.DisabledTagConfig(),
+		ParseThreads(2),
+		WriteChan(writeChan),
+		DropFuture(uint32(0)),
+		DropPast(uint32(0)),
+		DropLongerThan(0),
+		ReadTimeout(uint32(0)),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tcp.Stop()
+
+	conn, err := net.DialTimeout("tcp", address, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	oversized := bytes.Repeat([]byte("a"), 300*1024) // > len(GetBuffer().Body)
+	if _, err = conn.Write(oversized); err != nil {
+		conn.Close()
+		t.Fatal(err)
+	}
+	tcpConn, ok := conn.(*net.TCPConn)
+	if !ok {
+		conn.Close()
+		t.Fatal("dial did not return a *net.TCPConn")
+	}
+	if err = tcpConn.CloseWrite(); err != nil {
+		conn.Close()
+		t.Fatal(err)
+	}
+
+	// The counter increment happens before the active-connections decrement,
+	// so one snapshot with both values proves the handler finished.
+	stats := map[string]float64{}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		stats = map[string]float64{}
+		tcp.Stat(func(metric string, value float64) {
+			stats[metric] = value
+		})
+		if stats["bufferExceededDropped"] == 1 && stats["active"] == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			conn.Close()
+			t.Fatalf("connection handler did not finish within 5s, last stats: %+v", stats)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// Nothing from the oversized line may reach the parser.
+	select {
+	case b := <-writeChan:
+		b.Release()
+		t.Fatal("oversized line was forwarded to writeChan")
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	// A second connection still delivers its point.
+	conn2, err := net.DialTimeout("tcp", address, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn2.Close()
+
+	var sb stringutils.Builder
+	ts := uint32(time.Now().Unix())
+	pointToBuf(&sb, &reader.Point{Path: "a.b", Value: 1.0, Timestamp: ts})
+	if _, err = conn2.Write(sb.Bytes()); err != nil {
+		t.Fatal(err)
+	}
+
+	b := recvWriteBuffer(t, writeChan, 2*time.Second)
+	verifyIndexUploaded(t, bytes.NewReader(b.Bytes()), []reader.Point{
+		{Path: "a.b", Value: 1.0, Timestamp: ts, Days: uint16(ts / 86400)},
+	}, 0, uint32(time.Now().Unix()))
+	b.Release()
+}
+
 func TestTCP(t *testing.T) {
 	writeChan := make(chan *RowBinary.WriteBuffer)
 	address, err := tests.GetFreeTCPPort("")
