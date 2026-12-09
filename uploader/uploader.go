@@ -2,6 +2,7 @@ package uploader
 
 import (
 	"fmt"
+	"time"
 
 	"github.com/lomik/zapwriter"
 	"go.uber.org/zap"
@@ -11,13 +12,18 @@ type Uploader interface {
 	Start() error
 	Stop()
 	Stat(send func(metric string, value float64))
+	Enqueue(filename string)
 }
 
 type UploaderWithReset interface {
 	Reset()
 }
 
-func New(path string, name string, config *Config) (Uploader, error) {
+// New creates an uploader for the directory path. onFinished, if not nil, is
+// called with the base name of a spool file (e.g. "default.123" or
+// "default.123.lz4") after the upload succeeded and the file was marked
+// finished.
+func New(path string, name string, config *Config, onFinished func(name string)) (Uploader, error) {
 	c := *config
 
 	if c.Threads < 1 {
@@ -26,12 +32,14 @@ func New(path string, name string, config *Config) (Uploader, error) {
 
 	logger := zapwriter.Logger("upload").With(zap.String("name", name))
 	u := &Base{
-		path:    path,
-		name:    name,
-		queue:   make(chan string, 1024),
-		inQueue: make(map[string]bool),
-		logger:  logger,
-		config:  &c,
+		path:       path,
+		name:       name,
+		queue:      make(chan string, 1024),
+		inQueue:    make(map[string]bool),
+		logger:     logger,
+		config:     &c,
+		backoff:    newBackoff(time.Second, 60*time.Second),
+		onFinished: onFinished,
 	}
 
 	if c.Type != "points" && c.Type != "points-reverse" && len(c.IgnoredPatterns) > 0 {

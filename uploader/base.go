@@ -3,6 +3,7 @@ package uploader
 import (
 	"compress/gzip"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"io/ioutil"
@@ -21,17 +22,23 @@ import (
 	"github.com/lomik/carbon-clickhouse/helper/stop"
 )
 
+// rescanInterval is the safety-net rescan period; normal operation is driven
+// by the event queue (Base.Enqueue).
+const rescanInterval = 30 * time.Second
+
 type Base struct {
 	stop.Struct
 	sync.Mutex
-	name    string
-	path    string
-	config  *Config
-	queue   chan string
-	inQueue map[string]bool
-	logger  *zap.Logger
-	handler func(ctx context.Context, logger *zap.Logger, filename string) (uint64, error) // upload single file
-	query   string
+	name       string
+	path       string
+	config     *Config
+	queue      chan string
+	inQueue    map[string]bool
+	logger     *zap.Logger
+	handler    func(ctx context.Context, logger *zap.Logger, filename string) (uint64, error) // upload single file
+	query      string
+	backoff    *backoff
+	onFinished func(name string) // base name of the file after MarkAsFinished; may be nil
 
 	stat struct {
 		uploaded        uint32
@@ -127,8 +134,38 @@ func (u *Base) scanDir(ctx context.Context) {
 	}
 }
 
+// Enqueue adds a file for uploading. filename is the base name of the spool
+// file (e.g. "default.123" or "default.123.lz4"); it is joined with the
+// uploader directory. It never blocks: if the queue is full the file is
+// dropped (and removed from inQueue) so that the periodic rescan picks it up.
+func (u *Base) Enqueue(filename string) {
+	fn := filepath.Join(u.path, filename)
+
+	u.Lock()
+	if u.inQueue[fn] {
+		u.Unlock()
+		return
+	}
+	u.inQueue[fn] = true
+	u.Unlock()
+
+	select {
+	case u.queue <- fn:
+		// pass
+	default:
+		// queue is full: drop it, the rescan will catch it later
+		u.logger.Warn("upload queue is full, file will be retried by rescan",
+			zap.String("filename", fn),
+		)
+		u.RemoveFromQueue(fn)
+	}
+}
+
 func (u *Base) watchWorker(ctx context.Context) {
-	ticker := time.NewTicker(time.Second)
+	// scan once at start, then only as a safety net
+	u.scanDir(ctx)
+
+	ticker := time.NewTicker(rescanInterval)
 	defer ticker.Stop()
 
 	for {
@@ -178,39 +215,140 @@ func (u *Base) uploadWorker(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case filename := <-u.queue:
-			startTime := time.Now()
-			logger := u.logger.With(zap.String("filename", filename))
-			logger.Info("start handle")
-
-			n, err := u.handler(ctx, logger, filename)
-
-			duration := time.Since(startTime)
-			atomic.AddUint64(&u.stat.uploadTime, uint64(duration.Milliseconds()))
-
-			if err != nil {
-				atomic.AddUint32(&u.stat.errors, 1)
-				logger.Error("handle failed",
-					zap.Uint64("metrics", n),
-					zap.Error(err),
-					zap.Duration("time", duration),
-				)
-
-				time.Sleep(time.Second)
-			} else {
-				atomic.AddUint32(&u.stat.uploaded, 1)
-				atomic.AddUint64(&u.stat.uploadedMetrics, n)
-				logger.Info("handle success",
-					zap.Uint64("metrics", n),
-					zap.Duration("time", duration),
-				)
-			}
-
-			if err == nil {
-				u.MarkAsFinished(filename)
-			}
-			u.RemoveFromQueue(filename)
+			u.handleFile(ctx, filename)
 		}
 	}
+}
+
+// handleFile uploads one file. It retries with the shared per-uploader backoff;
+// while the backoff is active (the remote is presumed down) it probes /ping
+// first and does not re-parse the file. On success the file is marked finished
+// and onFinished is called with its base name. A vanished file (ErrNotExist) is
+// dropped without a backoff penalty. The file is always removed from the queue
+// on exit; the periodic rescan re-adds whatever is left.
+func (u *Base) handleFile(ctx context.Context, filename string) {
+	defer u.RemoveFromQueue(filename)
+
+	if err := ctx.Err(); err != nil {
+		return
+	}
+
+	startTime := time.Now()
+	logger := u.logger.With(zap.String("filename", filename))
+	logger.Info("start handle")
+
+	for {
+		if err := u.backoff.Wait(ctx); err != nil {
+			logger.Info("upload aborted", zap.Error(err))
+			return
+		}
+
+		if u.backoff.Failing() {
+			if err := u.ping(ctx); err != nil {
+				atomic.AddUint32(&u.stat.errors, 1)
+				logger.Debug("ping failed", zap.Error(err))
+				u.backoff.Failure()
+				continue
+			}
+		}
+
+		n, err := u.handler(ctx, logger, filename)
+
+		duration := time.Since(startTime)
+		atomic.AddUint64(&u.stat.uploadTime, uint64(duration.Milliseconds()))
+
+		if err == nil {
+			u.backoff.Success()
+			atomic.AddUint32(&u.stat.uploaded, 1)
+			atomic.AddUint64(&u.stat.uploadedMetrics, n)
+			logger.Info("handle success",
+				zap.Uint64("metrics", n),
+				zap.Duration("time", duration),
+			)
+
+			u.MarkAsFinished(filename)
+			if u.onFinished != nil {
+				u.onFinished(filepath.Base(filename))
+			}
+			return
+		}
+
+		if errors.Is(err, os.ErrNotExist) {
+			// the spool file was removed (e.g. its master was cleaned up):
+			// drop it, no backoff penalty
+			logger.Info("file is missing, dropped", zap.Error(err))
+			return
+		}
+
+		atomic.AddUint32(&u.stat.errors, 1)
+		logger.Error("handle failed",
+			zap.Uint64("metrics", n),
+			zap.Error(err),
+			zap.Duration("time", duration),
+		)
+		u.backoff.Failure()
+	}
+}
+
+// pingURL builds the /ping URL for a ClickHouse URL: scheme + host + path
+// joined with "ping", without credentials and query string.
+func pingURL(raw string) (string, error) {
+	p, err := url.Parse(raw)
+	if err != nil {
+		return "", err
+	}
+	if p.Scheme == "" || p.Host == "" {
+		return "", fmt.Errorf("ping URL %q is not a valid http(s) URL", redactURL(raw))
+	}
+
+	return (&url.URL{
+		Scheme: p.Scheme,
+		Host:   p.Host,
+		Path:   strings.TrimRight(p.Path, "/") + "/ping",
+	}).String(), nil
+}
+
+// redactURL strips credentials and query string (which may contain a password)
+// from a URL, for safe logging and error messages.
+func redactURL(raw string) string {
+	p, err := url.Parse(raw)
+	if err != nil {
+		return "<invalid URL>"
+	}
+	p.User = nil
+	p.RawQuery = ""
+	p.Fragment = ""
+	return p.String()
+}
+
+// ping probes the ClickHouse /ping endpoint with the uploader's http client.
+// A non-200 response is an error.
+func (u *Base) ping(ctx context.Context) error {
+	target, err := pingURL(u.config.URL)
+	if err != nil {
+		return err
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	if err != nil {
+		return err
+	}
+
+	resp, err := u.config.client.Do(req)
+	if err != nil {
+		if ue, ok := err.(*url.Error); ok {
+			return fmt.Errorf("ping %s: %w", redactURL(ue.URL), ue.Err)
+		}
+		return err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := ioutil.ReadAll(io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("ping %s: unexpected response status %d: %s", target, resp.StatusCode, string(body))
+	}
+
+	return nil
 }
 
 func compress(data *io.PipeReader) io.Reader {
@@ -265,6 +403,11 @@ func (u *Base) insertRowBinary(table string, data *io.PipeReader) error {
 	}
 	resp, err := u.config.client.Do(req)
 	if err != nil {
+		// http.Client errors embed the full URL including query credentials;
+		// rewrap it with a redacted URL
+		if ue, ok := err.(*url.Error); ok {
+			return fmt.Errorf("%s: %w", redactURL(ue.URL), ue.Err)
+		}
 		return err
 	}
 	defer resp.Body.Close()
