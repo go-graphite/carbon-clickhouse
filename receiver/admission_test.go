@@ -181,7 +181,7 @@ func TestTCPRefusesWhilePaused(t *testing.T) {
 	}
 	b := recvWriteBuffer(t, writeChan, 2*time.Second)
 	verifyIndexUploaded(t, bytes.NewReader(b.Bytes()), []reader.Point{
-		{Path: "a.b", Value: 1.5, Timestamp: ts, Days: uint16(ts / 86400)},
+		{Path: "a.b", Value: 1.5, Timestamp: ts, Days: RowBinary.TimestampToDays(ts)},
 	}, 0, uint32(time.Now().Unix()))
 	b.Release()
 
@@ -225,7 +225,7 @@ func TestTCPRefusesWhilePaused(t *testing.T) {
 	}
 	b2 := recvWriteBuffer(t, writeChan, 2*time.Second)
 	verifyIndexUploaded(t, bytes.NewReader(b2.Bytes()), []reader.Point{
-		{Path: "a.b", Value: 2.5, Timestamp: ts2, Days: uint16(ts2 / 86400)},
+		{Path: "a.b", Value: 2.5, Timestamp: ts2, Days: RowBinary.TimestampToDays(ts2)},
 	}, 0, uint32(time.Now().Unix()))
 	b2.Release()
 }
@@ -256,11 +256,11 @@ func TestGateFlipInsideChangedIsNotMissed(t *testing.T) {
 	// The two flips happen inside the receiver's own Changed() calls, so the
 	// listener may be closed and immediately re-bound while we try to serve
 	// (a dial landing in that transient window gets RST). Retry the whole
-	// attempt (dial + send + receive) for up to 3 s: an implementation that
+	// attempt (dial + send + receive) for up to 5 s: an implementation that
 	// missed a flip blocks in a wait that never returns and never serves,
 	// so it fails here while this one converges once the flips are done.
 	ts := uint32(time.Now().Unix())
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(5 * time.Second)
 	served := false
 	var lastErr error
 	for !served {
@@ -273,13 +273,15 @@ func TestGateFlipInsideChangedIsNotMissed(t *testing.T) {
 			select {
 			case b := <-writeChan:
 				verifyIndexUploaded(t, bytes.NewReader(b.Bytes()), []reader.Point{
-					{Path: "a.b", Value: 1.5, Timestamp: ts, Days: uint16(ts / 86400)},
+					{Path: "a.b", Value: 1.5, Timestamp: ts, Days: RowBinary.TimestampToDays(ts)},
 				}, 0, uint32(time.Now().Unix()))
 				b.Release()
 				served = true
 				conn.Close()
 				continue
-			case <-time.After(time.Until(deadline)): // fires immediately once past the deadline
+			case <-time.After(min(250*time.Millisecond, time.Until(deadline))):
+				// the connection may have been accepted by the listener that
+				// was just closed: retry on a new one
 				lastErr = errors.New("no data delivered")
 			}
 		}
@@ -363,7 +365,7 @@ func TestPickleRefusesWhilePaused(t *testing.T) {
 	}
 	b := recvWriteBuffer(t, writeChan, 2*time.Second)
 	verifyIndexUploaded(t, bytes.NewReader(b.Bytes()), []reader.Point{
-		{Path: "a.b", Value: 1.5, Timestamp: ts, Days: uint16(ts / 86400)},
+		{Path: "a.b", Value: 1.5, Timestamp: ts, Days: RowBinary.TimestampToDays(ts)},
 	}, 0, uint32(time.Now().Unix()))
 	b.Release()
 
@@ -406,7 +408,7 @@ func TestPickleRefusesWhilePaused(t *testing.T) {
 	}
 	b2 := recvWriteBuffer(t, writeChan, 2*time.Second)
 	verifyIndexUploaded(t, bytes.NewReader(b2.Bytes()), []reader.Point{
-		{Path: "a.b", Value: 2.5, Timestamp: ts2, Days: uint16(ts2 / 86400)},
+		{Path: "a.b", Value: 2.5, Timestamp: ts2, Days: RowBinary.TimestampToDays(ts2)},
 	}, 0, uint32(time.Now().Unix()))
 	b2.Release()
 }

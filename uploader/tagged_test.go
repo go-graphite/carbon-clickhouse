@@ -309,7 +309,7 @@ func TestTaggedParseFileDedup(t *testing.T) {
 			path:    "writtenBytes?app=carbon-clickhouse&project=carbon&subsystem=writer",
 			value:   1.0,
 			time:    1559465760,
-			date:    18049,
+			date:    fixtureDay1,
 			version: 1559465760,
 		},
 		{
@@ -317,7 +317,7 @@ func TestTaggedParseFileDedup(t *testing.T) {
 			path:    "writtenBytes?app=carbon-clickhouse&project=carbon&subsystem=writer",
 			value:   2.0,
 			time:    1559465800,
-			date:    18049,
+			date:    fixtureDay1,
 			version: 1559465800,
 		},
 		{
@@ -325,14 +325,14 @@ func TestTaggedParseFileDedup(t *testing.T) {
 			path:    "writtenBytes?app=carbon-clickhouse&project=carbon&subsystem=writer",
 			value:   1.0,
 			time:    1662098177,
-			date:    19237,
+			date:    fixtureDay2,
 			version: 1662098177,
 		},
 		{
 			path:    "errors?app=carbon-clickhouse&project=carbon&subsystem=receiver&type=tcp",
 			value:   1.0,
 			time:    1559465760,
-			date:    18049,
+			date:    fixtureDay1,
 			version: 1559465760,
 		},
 		{
@@ -340,7 +340,7 @@ func TestTaggedParseFileDedup(t *testing.T) {
 			path:    "carbon.agents.carbon-clickhouse.writer.writtenBytes",
 			value:   1.0,
 			time:    1559465760,
-			date:    18049,
+			date:    fixtureDay1,
 			version: 1559465760,
 		},
 	}
@@ -348,90 +348,90 @@ func TestTaggedParseFileDedup(t *testing.T) {
 	wantTaggedRecords := []taggedRecord{
 		// "writtenBytes?app=carbon-clickhouse&project=carbon&subsystem=writer"
 		{
-			days: 18049,
+			days: fixtureDay1,
 			tag1: "__name__=writtenBytes",
 			path: "writtenBytes?app=carbon-clickhouse&project=carbon&subsystem=writer",
 			tags: []string{"__name__=writtenBytes", "app=carbon-clickhouse", "project=carbon", "subsystem=writer"},
 		},
 		{
-			days: 18049,
+			days: fixtureDay1,
 			tag1: "app=carbon-clickhouse",
 			path: "writtenBytes?app=carbon-clickhouse&project=carbon&subsystem=writer",
 			tags: []string{"__name__=writtenBytes", "app=carbon-clickhouse", "project=carbon", "subsystem=writer"},
 		},
 		{
-			days: 18049,
+			days: fixtureDay1,
 			tag1: "project=carbon",
 			path: "writtenBytes?app=carbon-clickhouse&project=carbon&subsystem=writer",
 			tags: []string{"__name__=writtenBytes", "app=carbon-clickhouse", "project=carbon", "subsystem=writer"},
 		},
 		{
-			days: 18049,
+			days: fixtureDay1,
 			tag1: "subsystem=writer",
 			path: "writtenBytes?app=carbon-clickhouse&project=carbon&subsystem=writer",
 			tags: []string{"__name__=writtenBytes", "app=carbon-clickhouse", "project=carbon", "subsystem=writer"},
 		},
 		// next day
 		{
-			days: 19237,
+			days: fixtureDay2,
 			tag1: "__name__=writtenBytes",
 			path: "writtenBytes?app=carbon-clickhouse&project=carbon&subsystem=writer",
 			tags: []string{"__name__=writtenBytes", "app=carbon-clickhouse", "project=carbon", "subsystem=writer"},
 		},
 		{
-			days: 19237,
+			days: fixtureDay2,
 			tag1: "app=carbon-clickhouse",
 			path: "writtenBytes?app=carbon-clickhouse&project=carbon&subsystem=writer",
 			tags: []string{"__name__=writtenBytes", "app=carbon-clickhouse", "project=carbon", "subsystem=writer"},
 		},
 		{
-			days: 19237,
+			days: fixtureDay2,
 			tag1: "project=carbon",
 			path: "writtenBytes?app=carbon-clickhouse&project=carbon&subsystem=writer",
 			tags: []string{"__name__=writtenBytes", "app=carbon-clickhouse", "project=carbon", "subsystem=writer"},
 		},
 		{
-			days: 19237,
+			days: fixtureDay2,
 			tag1: "subsystem=writer",
 			path: "writtenBytes?app=carbon-clickhouse&project=carbon&subsystem=writer",
 			tags: []string{"__name__=writtenBytes", "app=carbon-clickhouse", "project=carbon", "subsystem=writer"},
 		},
 		// "errors?app=carbon-clickhouse&project=carbon&subsystem=receiver&type=tcp"
 		{
-			days: 18049,
+			days: fixtureDay1,
 			tag1: "__name__=errors",
 			path: "errors?app=carbon-clickhouse&project=carbon&subsystem=receiver&type=tcp",
 			tags: []string{"__name__=errors", "app=carbon-clickhouse", "project=carbon", "subsystem=receiver", "type=tcp"},
 		},
 		{
-			days: 18049,
+			days: fixtureDay1,
 			tag1: "app=carbon-clickhouse",
 			path: "errors?app=carbon-clickhouse&project=carbon&subsystem=receiver&type=tcp",
 			tags: []string{"__name__=errors", "app=carbon-clickhouse", "project=carbon", "subsystem=receiver", "type=tcp"},
 		},
 		{
-			days: 18049,
+			days: fixtureDay1,
 			tag1: "project=carbon",
 			path: "errors?app=carbon-clickhouse&project=carbon&subsystem=receiver&type=tcp",
 			tags: []string{"__name__=errors", "app=carbon-clickhouse", "project=carbon", "subsystem=receiver", "type=tcp"},
 		},
 		{
-			days: 18049,
+			days: fixtureDay1,
 			tag1: "subsystem=receiver",
 			path: "errors?app=carbon-clickhouse&project=carbon&subsystem=receiver&type=tcp",
 			tags: []string{"__name__=errors", "app=carbon-clickhouse", "project=carbon", "subsystem=receiver", "type=tcp"},
 		},
 		{
-			days: 18049,
+			days: fixtureDay1,
 			tag1: "type=tcp",
 			path: "errors?app=carbon-clickhouse&project=carbon&subsystem=receiver&type=tcp",
 			tags: []string{"__name__=errors", "app=carbon-clickhouse", "project=carbon", "subsystem=receiver", "type=tcp"},
 		},
 	}
 	cacheMap := map[string]bool{
-		"18049:writtenBytes?app=carbon-clickhouse&project=carbon&subsystem=writer":      true,
-		"19237:writtenBytes?app=carbon-clickhouse&project=carbon&subsystem=writer":      true,
-		"18049:errors?app=carbon-clickhouse&project=carbon&subsystem=receiver&type=tcp": true,
+		fixtureKey1 + ":writtenBytes?app=carbon-clickhouse&project=carbon&subsystem=writer":      true,
+		fixtureKey2 + ":writtenBytes?app=carbon-clickhouse&project=carbon&subsystem=writer":      true,
+		fixtureKey1 + ":errors?app=carbon-clickhouse&project=carbon&subsystem=receiver&type=tcp": true,
 	}
 
 	filename, err := writeFile(points, config.CompAlgoNone, 0)

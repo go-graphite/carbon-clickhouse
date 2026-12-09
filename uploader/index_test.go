@@ -18,6 +18,14 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
+// days of the fixture timestamps in the local zone, like the uploaders compute them
+var (
+	fixtureDay1 = RowBinary.TimestampToDays(1559465760)
+	fixtureDay2 = RowBinary.TimestampToDays(1662098177)
+	fixtureKey1 = strconv.Itoa(int(fixtureDay1))
+	fixtureKey2 = strconv.Itoa(int(fixtureDay2))
+)
+
 type indexRecord struct {
 	date    uint16
 	level   uint32
@@ -66,7 +74,7 @@ func TestIndexParseFileDedup(t *testing.T) {
 			path:    "carbon.agents.carbon-clickhouse.writer.writtenBytes",
 			value:   1.0,
 			time:    1559465760,
-			date:    18049,
+			date:    fixtureDay1,
 			version: 1559465760,
 		},
 		{
@@ -74,7 +82,7 @@ func TestIndexParseFileDedup(t *testing.T) {
 			path:    "carbon.agents.carbon-clickhouse.writer.writtenBytes",
 			value:   2.0,
 			time:    1559465800,
-			date:    18049,
+			date:    fixtureDay1,
 			version: 1559465800,
 		},
 		{
@@ -82,7 +90,7 @@ func TestIndexParseFileDedup(t *testing.T) {
 			path:    "carbon.agents.carbon-clickhouse.tcp.receiver.errors",
 			value:   2.0,
 			time:    1559465800,
-			date:    18049,
+			date:    fixtureDay1,
 			version: 1559465800,
 		},
 		{
@@ -90,7 +98,7 @@ func TestIndexParseFileDedup(t *testing.T) {
 			path:    "carbon.agents.carbon-clickhouse.tcp.receiver.errors",
 			value:   1.0,
 			time:    1662098177,
-			date:    19237,
+			date:    fixtureDay2,
 			version: 1662098177,
 		},
 		{
@@ -98,7 +106,7 @@ func TestIndexParseFileDedup(t *testing.T) {
 			path:    "errors?app=carbon-clickhouse&scope=tcp",
 			value:   1.0,
 			time:    1662098177,
-			date:    19237,
+			date:    fixtureDay2,
 			version: 1662098177,
 		},
 	}
@@ -111,27 +119,27 @@ func TestIndexParseFileDedup(t *testing.T) {
 		{date: 42, level: TreeLevelOffset + 2, name: "carbon.agents."},
 		{date: 42, level: TreeLevelOffset + 1, name: "carbon."},
 		{date: 42, level: ReverseTreeLevelOffset + 5, name: "writtenBytes.writer.carbon-clickhouse.agents.carbon"},
-		{date: 18049, level: 5, name: "carbon.agents.carbon-clickhouse.writer.writtenBytes"},
-		{date: 18049, level: ReverseLevelOffset + 5, name: "writtenBytes.writer.carbon-clickhouse.agents.carbon"},
+		{date: fixtureDay1, level: 5, name: "carbon.agents.carbon-clickhouse.writer.writtenBytes"},
+		{date: fixtureDay1, level: ReverseLevelOffset + 5, name: "writtenBytes.writer.carbon-clickhouse.agents.carbon"},
 		// carbon.agents.carbon-clickhouse.tcp.errors
 		{date: 42, level: TreeLevelOffset + 6, name: "carbon.agents.carbon-clickhouse.tcp.receiver.errors"},
 		{date: 42, level: TreeLevelOffset + 5, name: "carbon.agents.carbon-clickhouse.tcp.receiver."},
 		{date: 42, level: TreeLevelOffset + 4, name: "carbon.agents.carbon-clickhouse.tcp."},
 		{date: 42, level: ReverseTreeLevelOffset + 6, name: "errors.receiver.tcp.carbon-clickhouse.agents.carbon"},
-		{date: 18049, level: 6, name: "carbon.agents.carbon-clickhouse.tcp.receiver.errors"},
-		{date: 18049, level: ReverseLevelOffset + 6, name: "errors.receiver.tcp.carbon-clickhouse.agents.carbon"},
+		{date: fixtureDay1, level: 6, name: "carbon.agents.carbon-clickhouse.tcp.receiver.errors"},
+		{date: fixtureDay1, level: ReverseLevelOffset + 6, name: "errors.receiver.tcp.carbon-clickhouse.agents.carbon"},
 		// next day
 		// TODO (msaf1980): maybe can deduplicated, but not at now
 		{date: 42, level: TreeLevelOffset + 6, name: "carbon.agents.carbon-clickhouse.tcp.receiver.errors"},
 		{date: 42, level: ReverseTreeLevelOffset + 6, name: "errors.receiver.tcp.carbon-clickhouse.agents.carbon"},
 		// next day - continue
-		{date: 19237, level: 6, name: "carbon.agents.carbon-clickhouse.tcp.receiver.errors"},
-		{date: 19237, level: ReverseLevelOffset + 6, name: "errors.receiver.tcp.carbon-clickhouse.agents.carbon"},
+		{date: fixtureDay2, level: 6, name: "carbon.agents.carbon-clickhouse.tcp.receiver.errors"},
+		{date: fixtureDay2, level: ReverseLevelOffset + 6, name: "errors.receiver.tcp.carbon-clickhouse.agents.carbon"},
 	}
 	cacheMap := map[string]bool{
-		"18049:carbon.agents.carbon-clickhouse.tcp.receiver.errors": true,
-		"18049:carbon.agents.carbon-clickhouse.writer.writtenBytes": true,
-		"19237:carbon.agents.carbon-clickhouse.tcp.receiver.errors": true,
+		fixtureKey1 + ":carbon.agents.carbon-clickhouse.tcp.receiver.errors": true,
+		fixtureKey1 + ":carbon.agents.carbon-clickhouse.writer.writtenBytes": true,
+		fixtureKey2 + ":carbon.agents.carbon-clickhouse.tcp.receiver.errors": true,
 	}
 
 	filename, err := writeFile(points, config.CompAlgoNone, 0)
@@ -203,7 +211,7 @@ func TestIndexParseFileDedupNoDaily(t *testing.T) {
 			path:    "carbon.agents.carbon-clickhouse.writer.writtenBytes",
 			value:   1.0,
 			time:    1559465760,
-			date:    18049,
+			date:    fixtureDay1,
 			version: 1559465760,
 		},
 		{
@@ -211,7 +219,7 @@ func TestIndexParseFileDedupNoDaily(t *testing.T) {
 			path:    "carbon.agents.carbon-clickhouse.writer.writtenBytes",
 			value:   2.0,
 			time:    1559465800,
-			date:    18049,
+			date:    fixtureDay1,
 			version: 1559465800,
 		},
 		{
@@ -219,7 +227,7 @@ func TestIndexParseFileDedupNoDaily(t *testing.T) {
 			path:    "carbon.agents.carbon-clickhouse.tcp.receiver.errors",
 			value:   2.0,
 			time:    1559465800,
-			date:    18049,
+			date:    fixtureDay1,
 			version: 1559465800,
 		},
 		{
@@ -227,7 +235,7 @@ func TestIndexParseFileDedupNoDaily(t *testing.T) {
 			path:    "carbon.agents.carbon-clickhouse.tcp.receiver.errors",
 			value:   1.0,
 			time:    1662098177,
-			date:    19237,
+			date:    fixtureDay2,
 			version: 1662098177,
 		},
 		{
@@ -235,7 +243,7 @@ func TestIndexParseFileDedupNoDaily(t *testing.T) {
 			path:    "errors?app=carbon-clickhouse&scope=tcp",
 			value:   1.0,
 			time:    1662098177,
-			date:    19237,
+			date:    fixtureDay2,
 			version: 1662098177,
 		},
 	}

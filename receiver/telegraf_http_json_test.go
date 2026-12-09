@@ -70,13 +70,13 @@ func TestTelegrafHttpJson(t *testing.T) {
 			Path:      "name%20with%20space.counter?key+with+space=value+with+space&_name=name_value",
 			Value:     3538944,
 			Timestamp: 1670348700,
-			Days:      19332,
+			Days:      RowBinary.TimestampToDays(1670348700),
 		},
 		{
 			Path:      "name%20with%20space.gauge?key1=value2&key2=value2",
 			Value:     3538945,
 			Timestamp: 1670348702,
-			Days:      19332,
+			Days:      RowBinary.TimestampToDays(1670348702),
 		},
 	}
 
