@@ -43,11 +43,10 @@ func (base *Base) PickleParseBytes(ctx context.Context, b []byte, now uint32) {
 
 	fail := func() {
 		// @TODO: log
-		flush()
 		atomic.AddUint64(&base.stat.errors, 1)
 	}
 
-	pickle.ParseMessage(b, func(name string, value float64, timestamp int64) {
+	err := pickle.ParseMessage(b, func(name string, value float64, timestamp int64) {
 		name, err := tags.Graphite(base.Tags, name)
 		if err != nil {
 			// @TODO: log?
@@ -58,12 +57,13 @@ func (base *Base) PickleParseBytes(ctx context.Context, b []byte, now uint32) {
 			return
 		}
 
+		if len(name) > RowBinary.WriteBufferSize-50 {
+			fail()
+			return
+		}
+
 		if !wb.CanWriteGraphitePoint(len(name)) {
 			flush()
-			if len(name) > RowBinary.WriteBufferSize-50 {
-				fail()
-				return
-			}
 			wb = RowBinary.GetWriteBuffer()
 		}
 
@@ -76,6 +76,9 @@ func (base *Base) PickleParseBytes(ctx context.Context, b []byte, now uint32) {
 
 		metricCount++
 	})
+	if err != nil {
+		fail()
+	}
 
 	flush()
 	if metricCount > 0 {
