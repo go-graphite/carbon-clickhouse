@@ -136,19 +136,21 @@ func releaseIndexBuffer(b *indexBuffers) {
 	indexBufferPool.Put(b)
 }
 
-func (u *Index) parseFile(filename string, out io.Writer) (uint64, map[string]bool, error) {
+// parseFile writes the index records of one spool file to out. newSeries is
+// the batch-wide set of series this attempt has emitted; series it skips
+// keep the INSERT free of duplicates across the batch's files.
+func (u *Index) parseFile(filename string, out io.Writer, newSeries map[string]bool) (uint64, error) {
 	var reader *RowBinary.Reader
 	var err error
 	var n uint64
 
 	reader, err = RowBinary.NewReader(filename, false)
 	if err != nil {
-		return n, nil, err
+		return n, err
 	}
 	defer reader.Close()
 
 	version := uint32(time.Now().Unix())
-	newSeries := make(map[string]bool)
 	indexBuf := getIndexBuffer()
 	defer releaseIndexBuffer(indexBuf)
 
@@ -212,9 +214,9 @@ LineLoop:
 		// Write data
 		_, err = out.Write(indexBuf.wb.Bytes())
 		if err != nil {
-			return n, nil, err
+			return n, err
 		}
 	}
 
-	return n, newSeries, nil
+	return n, nil
 }

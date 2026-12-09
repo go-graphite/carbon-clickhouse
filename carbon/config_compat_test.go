@@ -96,6 +96,17 @@ func TestConfigCompat(t *testing.T) {
 		assert.EqualValues(t, 0, cfg.Data.MaxSize.Value())
 		assert.Len(t, cfg.Logging, 1)
 		assert.Len(t, cfg.Upload, 2)
+
+		// the default config carries the insert batching and dedup keys on
+		// both default uploaders
+		for _, name := range []string{"graphite", "graphite_tree"} {
+			require.Contains(t, cfg.Upload, name)
+			u := cfg.Upload[name]
+			assert.Equal(t, 100, u.MaxFilesPerInsert)
+			assert.Equal(t, int64(256<<20), u.MaxBytesPerInsert.Value())
+			require.NotNil(t, u.InsertDeduplicationToken)
+			assert.True(t, *u.InsertDeduplicationToken)
+		}
 	})
 
 	t.Run("ScalarShapes", func(t *testing.T) {

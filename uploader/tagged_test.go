@@ -452,7 +452,8 @@ func TestTaggedParseFileDedup(t *testing.T) {
 		t.Run("#"+strconv.Itoa(i), func(t *testing.T) {
 			var out bytes.Buffer
 			start := uint32(time.Now().Unix())
-			n, m, err := u.parseFile(filename, &out)
+			newSeries := make(map[string]bool)
+			n, err := u.parseFile(filename, &out, newSeries)
 			end := uint32(time.Now().Unix())
 			if err != nil {
 				t.Fatalf("Tagged.parseFile() got error: %v", err)
@@ -492,11 +493,11 @@ func TestTaggedParseFileDedup(t *testing.T) {
 			}
 
 			for v := range cacheMap {
-				if _, exist := m[v]; !exist {
+				if !newSeries[v] {
 					t.Errorf("Tagged.parseFile() got\n- map[%s]", v)
 				}
 			}
-			for v := range m {
+			for v := range newSeries {
 				if _, exist := cacheMap[v]; !exist {
 					t.Errorf("Tagged.parseFile() got\n+ map[%s]", v)
 				}
@@ -603,7 +604,8 @@ func TestTaggedParseFile(t *testing.T) {
 			t.Run(tt.name+"#"+strconv.Itoa(i), func(t *testing.T) {
 				var out bytes.Buffer
 				start := uint32(time.Now().Unix())
-				n, m, err := u.parseFile(filename, &out)
+				newSeries := make(map[string]bool)
+				n, err := u.parseFile(filename, &out, newSeries)
 				end := uint32(time.Now().Unix())
 				if err != nil {
 					t.Fatalf("Tagged.parseFile() got error: %v", err)
@@ -612,11 +614,11 @@ func TestTaggedParseFile(t *testing.T) {
 					t.Errorf("Tagged.parseFile() got %d, want %d", n, wantPoints)
 				}
 				for v := range cacheMap {
-					if _, exist := m[v]; !exist {
+					if !newSeries[v] {
 						t.Errorf("Index.parseFile() got\n- map[%s]", v)
 					}
 				}
-				for v := range m {
+				for v := range newSeries {
 					if _, exist := cacheMap[v]; !exist {
 						t.Errorf("Index.parseFile() got\n+ map[%s]", v)
 					}
@@ -657,7 +659,7 @@ func benchmarkTaggedParseFile(b *testing.B, bm *taggedBench, points []point, wan
 
 			out.Reset()
 
-			n, _, err := u.parseFile(filename, &out)
+			n, err := u.parseFile(filename, &out, make(map[string]bool))
 			if err != nil {
 				b.Fatalf("Tagged.parseFile() got error: %v", err)
 			}
@@ -747,7 +749,7 @@ func benchmarkTaggedParseFileParallel(b *testing.B, bm *taggedBench, points []po
 			for pb.Next() {
 				out.Reset()
 
-				n, _, err := u.parseFile(filename, &out)
+				n, err := u.parseFile(filename, &out, make(map[string]bool))
 				if err != nil {
 					b.Fatalf("Tagged.parseFile() got error: %v", err)
 				}

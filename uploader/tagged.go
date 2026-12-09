@@ -214,7 +214,10 @@ func releaseTagsBuffer(b *tagsBuffers) {
 	tagsBufferPool.Put(b)
 }
 
-func (u *Tagged) parseFile(filename string, out io.Writer) (uint64, map[string]bool, error) {
+// parseFile writes the tagged records of one spool file to out. newSeries is
+// the batch-wide set of series this attempt has emitted; series it skips
+// keep the INSERT free of duplicates across the batch's files.
+func (u *Tagged) parseFile(filename string, out io.Writer, newSeries map[string]bool) (uint64, error) {
 	var reader *RowBinary.Reader
 	var err error
 	var n uint64
@@ -223,11 +226,9 @@ func (u *Tagged) parseFile(filename string, out io.Writer) (uint64, map[string]b
 
 	reader, err = RowBinary.NewReader(filename, false)
 	if err != nil {
-		return n, nil, err
+		return n, err
 	}
 	defer reader.Close()
-
-	newTagged := make(map[string]bool)
 
 	tagsBuf := getTagsBuffer()
 	defer releaseTagsBuffer(tagsBuf)
@@ -257,7 +258,7 @@ LineLoop:
 			continue LineLoop
 		}
 
-		if newTagged[key] {
+		if newSeries[key] {
 			// already processed
 			continue LineLoop
 		}
@@ -270,12 +271,12 @@ LineLoop:
 			)
 			continue LineLoop
 		} else if _, err = out.Write(tagsBuf.wb.Bytes()); err != nil {
-			return n, nil, err
+			return n, err
 		}
 		// tagsBuf.wb.Reset()
 		// tagsBuf.tagsBuf.Reset()
-		newTagged[key] = true
+		newSeries[key] = true
 	}
 
-	return n, newTagged, nil
+	return n, nil
 }

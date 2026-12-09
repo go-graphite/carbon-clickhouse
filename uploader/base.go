@@ -34,7 +34,7 @@ type Base struct {
 	queue      chan string
 	inQueue    map[string]bool
 	logger     *zap.Logger
-	handler    func(ctx context.Context, logger *zap.Logger, filename string) (uint64, error) // upload single file
+	handler    func(ctx context.Context, logger *zap.Logger, filenames []string) (survivors []string, n uint64, err error) // upload a batch of spool files in one INSERT
 	query      string
 	backoff    *backoff
 	onFinished func(name string) // base name of the file after MarkAsFinished; may be nil
@@ -183,6 +183,15 @@ func (u *Base) MarkAsFinished(filename string) {
 	dn, fn := filepath.Split(filename)
 	err := os.Rename(filename, filepath.Join(dn, "_"+fn))
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			// the file is already gone (e.g. cleaned up between the upload
+			// and the rename): nothing to do, not an error
+			u.logger.Debug("file already gone",
+				zap.String("filename", filename),
+				zap.Error(err),
+			)
+			return
+		}
 		u.logger.Error("rename file failed",
 			zap.String("filename", filename),
 			zap.Error(err),
@@ -216,25 +225,84 @@ func (u *Base) uploadWorker(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case filename := <-u.queue:
-			u.handleFile(ctx, filename)
+			u.handleBatch(ctx, u.formBatch(filename))
 		}
 	}
 }
 
-// handleFile uploads one file. It retries with the shared per-uploader backoff;
-// while the backoff is active (the remote is presumed down) it probes /ping
-// first and does not re-parse the file. On success the file is marked finished
-// and onFinished is called with its base name. A vanished file (ErrNotExist) is
-// dropped without a backoff penalty. The file is always removed from the queue
-// on exit; the periodic rescan re-adds whatever is left.
-func (u *Base) handleFile(ctx context.Context, filename string) {
-	defer u.RemoveFromQueue(filename)
+// formBatch builds the batch of spool files to upload together. The first
+// file is always included (even if it alone exceeds the byte budget). While
+// the file count and input byte budget allow, more files that are already
+// queued are drained into the batch (non-blocking, stopping at the first
+// empty read); a candidate that does not fit is pushed back to the queue for
+// a later batch (MaxFilesPerInsert <= 1 disables this entirely). File size is
+// the master size behind the symlink; a stat error counts as 0 bytes.
+func (u *Base) formBatch(first string) []string {
+	batch := []string{first}
+
+	if u.config.MaxFilesPerInsert <= 1 {
+		return batch
+	}
+
+	var total int64
+	if st, err := os.Stat(first); err == nil {
+		total = st.Size()
+	}
+
+	maxBytes := u.config.MaxBytesPerInsert.Value()
+
+	for len(batch) < u.config.MaxFilesPerInsert {
+		select {
+		case fn := <-u.queue:
+			var size int64
+			if st, err := os.Stat(fn); err == nil {
+				size = st.Size()
+			}
+			if total+size > maxBytes {
+				// does not fit the byte budget: push it back for the next
+				// batch (batches are independent, order does not matter)
+				select {
+				case u.queue <- fn:
+				default:
+					// queue is full: drop it from inQueue so that the
+					// periodic rescan re-adds it (same as Enqueue)
+					u.logger.Warn("upload queue is full, file will be retried by rescan",
+						zap.String("filename", fn),
+					)
+					u.RemoveFromQueue(fn)
+				}
+				return batch
+			}
+			batch = append(batch, fn)
+			total += size
+		default:
+			return batch
+		}
+	}
+
+	return batch
+}
+
+// handleBatch uploads a batch of spool files in one INSERT. It retries the
+// exact same (frozen) file set with the shared per-uploader backoff; while
+// the backoff is active (the remote is presumed down) it probes /ping first
+// and does not re-parse the files. Files that arrive during the backoff are
+// handled as a later batch, never smuggled into the retry. On success every
+// surviving file is marked finished and onFinished is called with its base
+// name. The batch is always removed from the queue on exit (also on context
+// cancellation); the periodic rescan re-adds whatever is left.
+func (u *Base) handleBatch(ctx context.Context, filenames []string) {
+	defer func() {
+		for _, filename := range filenames {
+			u.RemoveFromQueue(filename)
+		}
+	}()
 
 	if err := ctx.Err(); err != nil {
 		return
 	}
 
-	logger := u.logger.With(zap.String("filename", filename))
+	logger := u.logger.With(zap.Int("files", len(filenames)))
 	logger.Info("start handle")
 
 	for {
@@ -253,31 +321,32 @@ func (u *Base) handleFile(ctx context.Context, filename string) {
 		}
 
 		startTime := time.Now()
-		n, err := u.handler(ctx, logger, filename)
+		survivors, n, err := u.handler(ctx, logger, filenames)
 
 		duration := time.Since(startTime)
 		atomic.AddUint64(&u.stat.uploadTime, uint64(duration.Milliseconds()))
 
 		if err == nil {
 			u.backoff.Success()
-			atomic.AddUint32(&u.stat.uploaded, 1)
+			atomic.AddUint32(&u.stat.uploaded, uint32(len(survivors)))
 			atomic.AddUint64(&u.stat.uploadedMetrics, n)
+
+			if len(survivors) == 0 {
+				logger.Info("all files in batch vanished")
+				return
+			}
+
 			logger.Info("handle success",
 				zap.Uint64("metrics", n),
 				zap.Duration("time", duration),
 			)
 
-			u.MarkAsFinished(filename)
-			if u.onFinished != nil {
-				u.onFinished(filepath.Base(filename))
+			for _, filename := range survivors {
+				u.MarkAsFinished(filename)
+				if u.onFinished != nil {
+					u.onFinished(filepath.Base(filename))
+				}
 			}
-			return
-		}
-
-		if errors.Is(err, os.ErrNotExist) {
-			// the spool file was removed (e.g. its master was cleaned up):
-			// drop it, no backoff penalty
-			logger.Info("file is missing, dropped", zap.Error(err))
 			return
 		}
 
@@ -378,7 +447,10 @@ func compress(data *io.PipeReader) io.Reader {
 	return pr
 }
 
-func (u *Base) insertRowBinary(table string, data *io.PipeReader) error {
+// insertRowBinary streams data into one INSERT ... FORMAT RowBinary request.
+// When token is not empty it is sent as the insert_deduplication_token query
+// parameter, so a retry of the same batch is idempotent on the server.
+func (u *Base) insertRowBinary(table string, data *io.PipeReader, token string) error {
 	p, err := url.Parse(u.config.URL)
 	if err != nil {
 		return err
@@ -387,6 +459,9 @@ func (u *Base) insertRowBinary(table string, data *io.PipeReader) error {
 	q := p.Query()
 
 	q.Set("query", fmt.Sprintf("INSERT INTO %s FORMAT RowBinary", table))
+	if token != "" {
+		q.Set("insert_deduplication_token", token)
+	}
 	p.RawQuery = q.Encode()
 	queryURL := p.String()
 

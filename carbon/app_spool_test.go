@@ -2,6 +2,7 @@ package carbon
 
 import (
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -31,6 +32,8 @@ func TestAppPausesAndRecovers(t *testing.T) {
 		if strings.Contains(r.URL.RawQuery, "INSERT") {
 			atomic.AddInt64(&inserts, 1)
 		}
+		// like a real ClickHouse, consume the whole body before answering
+		_, _ = io.Copy(io.Discard, r.Body)
 		if up.Load() {
 			w.WriteHeader(http.StatusOK)
 			return

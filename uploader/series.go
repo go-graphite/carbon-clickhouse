@@ -25,19 +25,21 @@ func NewSeries(base *Base, reverse bool) *Series {
 	return u
 }
 
-func (u *Series) parseFile(filename string, out io.Writer) (uint64, map[string]bool, error) {
+// parseFile writes the series records of one spool file to out. newSeries is
+// the batch-wide set of series this attempt has emitted; series it skips
+// keep the INSERT free of duplicates across the batch's files.
+func (u *Series) parseFile(filename string, out io.Writer, newSeries map[string]bool) (uint64, error) {
 	var reader *RowBinary.Reader
 	var err error
 	var n uint64
 
 	reader, err = RowBinary.NewReader(filename, u.isReverse)
 	if err != nil {
-		return n, nil, err
+		return n, err
 	}
 	defer reader.Close()
 
 	version := uint32(time.Now().Unix())
-	newSeries := make(map[string]bool)
 	wb := RowBinary.GetWriteBuffer()
 
 	var level int
@@ -77,11 +79,11 @@ LineLoop:
 
 		_, err = out.Write(wb.Bytes())
 		if err != nil {
-			return n, nil, err
+			return n, err
 		}
 	}
 
 	wb.Release()
 
-	return n, newSeries, nil
+	return n, nil
 }

@@ -153,7 +153,8 @@ func TestIndexParseFileDedup(t *testing.T) {
 		t.Run("#"+strconv.Itoa(i), func(t *testing.T) {
 			var out bytes.Buffer
 			start := uint32(time.Now().Unix())
-			n, m, err := u.parseFile(filename, &out)
+			newSeries := make(map[string]bool)
+			n, err := u.parseFile(filename, &out, newSeries)
 			end := uint32(time.Now().Unix())
 			if err != nil {
 				t.Fatalf("Index.parseFile() got error: %v", err)
@@ -183,11 +184,11 @@ func TestIndexParseFileDedup(t *testing.T) {
 			}
 
 			for v := range cacheMap {
-				if _, exist := m[v]; !exist {
+				if !newSeries[v] {
 					t.Errorf("Index.parseFile() got\n- map[%s]", v)
 				}
 			}
-			for v := range m {
+			for v := range newSeries {
 				if _, exist := cacheMap[v]; !exist {
 					t.Errorf("Index.parseFile() got\n+ map[%s]", v)
 				}
@@ -282,7 +283,8 @@ func TestIndexParseFileDedupNoDaily(t *testing.T) {
 		t.Run("#"+strconv.Itoa(i), func(t *testing.T) {
 			var out bytes.Buffer
 			start := uint32(time.Now().Unix())
-			n, m, err := u.parseFile(filename, &out)
+			newSeries := make(map[string]bool)
+			n, err := u.parseFile(filename, &out, newSeries)
 			end := uint32(time.Now().Unix())
 			if err != nil {
 				t.Fatalf("Index.parseFile() got error: %v", err)
@@ -309,11 +311,11 @@ func TestIndexParseFileDedupNoDaily(t *testing.T) {
 			}
 
 			for v := range cacheMap {
-				if _, exist := m[v]; !exist {
+				if !newSeries[v] {
 					t.Errorf("Index.parseFile() got\n- map[%s]", v)
 				}
 			}
-			for v := range m {
+			for v := range newSeries {
 				if _, exist := cacheMap[v]; !exist {
 					t.Errorf("Index.parseFile() got\n+ map[%s]", v)
 				}
@@ -484,7 +486,8 @@ func TestIndexParseFile(t *testing.T) {
 			t.Run("#"+strconv.Itoa(i), func(t *testing.T) {
 				var out bytes.Buffer
 				start := uint32(time.Now().Unix())
-				n, m, err := u.parseFile(filename, &out)
+				newSeries := make(map[string]bool)
+				n, err := u.parseFile(filename, &out, newSeries)
 				end := uint32(time.Now().Unix())
 				if err != nil {
 					t.Fatalf("Index.parseFile() got error: %v", err)
@@ -493,11 +496,11 @@ func TestIndexParseFile(t *testing.T) {
 					t.Errorf("Index.parseFile() got %d, want %d", n, wantPoints)
 				}
 				for v := range cacheMap {
-					if _, exist := m[v]; !exist {
+					if !newSeries[v] {
 						t.Errorf("Index.parseFile() got\n- map[%s]", v)
 					}
 				}
-				for v := range m {
+				for v := range newSeries {
 					if _, exist := cacheMap[v]; !exist {
 						t.Errorf("Index.parseFile() got\n+ map[%s]", v)
 					}
@@ -538,7 +541,7 @@ func benchmarkIndexParseFile(b *testing.B, bm *indexBench, points []point, wantP
 		for i := 0; i < b.N; i++ {
 			out.Reset()
 
-			n, _, err := u.parseFile(filename, &out)
+			n, err := u.parseFile(filename, &out, make(map[string]bool))
 			if err != nil {
 				b.Fatalf("Index.parseFile() got error: %v", err)
 			}
@@ -627,7 +630,7 @@ func benchmarkIndexParseFileParallel(b *testing.B, bm *indexBench, points []poin
 			for i := 0; i < b.N; i++ {
 				out.Reset()
 
-				n, _, err := u.parseFile(filename, &out)
+				n, err := u.parseFile(filename, &out, make(map[string]bool))
 				if err != nil {
 					b.Fatalf("Index.parseFile() got error: %v", err)
 				}
