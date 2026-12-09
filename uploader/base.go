@@ -233,7 +233,6 @@ func (u *Base) handleFile(ctx context.Context, filename string) {
 		return
 	}
 
-	startTime := time.Now()
 	logger := u.logger.With(zap.String("filename", filename))
 	logger.Info("start handle")
 
@@ -252,6 +251,7 @@ func (u *Base) handleFile(ctx context.Context, filename string) {
 			}
 		}
 
+		startTime := time.Now()
 		n, err := u.handler(ctx, logger, filename)
 
 		duration := time.Since(startTime)
