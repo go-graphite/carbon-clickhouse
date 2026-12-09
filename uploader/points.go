@@ -4,8 +4,11 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
+	"os"
 
 	"go.uber.org/zap"
 
@@ -72,11 +75,31 @@ func (u *Points) parseAndFilter(filename string, out io.Writer) (uint64, error) 
 	return n, nil
 }
 
-func (u *Points) upload(ctx context.Context, logger *zap.Logger, filename string) (uint64, error) {
+// upload streams all files of the batch into one INSERT ... FORMAT RowBinary
+// carrying the dedup token of the survivor set. Files that vanished before
+// the INSERT started are dropped up front; a file that still vanishes while
+// being parsed is skipped. On any error the pipe is closed so the INSERT
+// request cannot leak; the parse error wins over the resulting upload error.
+// The dedup token is computed over the exact survivor set, so a retry of the
+// same batch sends the same bytes under the same token.
+func (u *Points) upload(ctx context.Context, logger *zap.Logger, filenames []string) (survivors []string, n uint64, err error) {
+	// drop vanished files before opening the pipe, so the dedup token covers
+	// exactly the set that is sent
+	survivors = make([]string, 0, len(filenames))
+	for _, fn := range filenames {
+		if _, statErr := os.Stat(fn); errors.Is(statErr, fs.ErrNotExist) {
+			continue
+		}
+		survivors = append(survivors, fn)
+	}
+
+	if len(survivors) == 0 {
+		return nil, 0, nil
+	}
+
 	var (
-		err, uploadErr error
-		uploadResult   chan error
-		n              uint64
+		parseErr, uploadErr error
+		uploadResult        chan error
 	)
 
 	pipeReader, pipeWriter := io.Pipe()
@@ -87,6 +110,7 @@ func (u *Points) upload(ctx context.Context, logger *zap.Logger, filename string
 		err := u.insertRowBinary(
 			u.query,
 			pipeReader,
+			u.dedupToken(survivors),
 		)
 		uploadResult <- err
 		if err != nil {
@@ -94,24 +118,45 @@ func (u *Points) upload(ctx context.Context, logger *zap.Logger, filename string
 		}
 	})
 
-	n, err = u.parseAndFilter(filename, out)
-	if err == nil {
-		err = out.Flush()
+Loop:
+	for _, fn := range survivors {
+		m, perr := u.parseAndFilter(fn, out)
+		n += m
+		if perr != nil {
+			if errors.Is(perr, fs.ErrNotExist) {
+				// vanished between the stat above and the parse: skip it
+				continue
+			}
+			parseErr = perr
+			break Loop
+		}
 	}
-	_ = pipeWriter.CloseWithError(err)
+	if parseErr == nil {
+		parseErr = out.Flush()
+	}
+	_ = pipeWriter.CloseWithError(parseErr)
 
 	select {
 	case uploadErr = <-uploadResult:
 		// pass
 	case <-ctx.Done():
-		return n, fmt.Errorf("upload aborted")
+		return survivors, n, fmt.Errorf("upload aborted")
 	}
 
-	if err != nil {
-		return n, err
-	} else if uploadErr != nil {
-		return n, uploadErr
-	} else {
-		return n, nil
+	// On a parse error the pipeWriter is closed with it, so the INSERT
+	// request usually fails with the same error: the parse error wins (as
+	// today). The one exception: io.ErrClosedPipe together with a successful
+	// upload means the transport closed an exchange the server had already
+	// answered (200) before consuming the whole body; the server's verdict
+	// is authoritative, so the batch is not failed over a late pipe close.
+	// A real ClickHouse only answers 200 after reading the full body, so
+	// this cannot mask data loss there.
+	if parseErr != nil && !(errors.Is(parseErr, io.ErrClosedPipe) && uploadErr == nil) {
+		return survivors, n, parseErr
 	}
+	if uploadErr != nil {
+		return survivors, n, uploadErr
+	}
+
+	return survivors, n, nil
 }

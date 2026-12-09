@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -21,12 +22,24 @@ import (
 	"go.uber.org/zap"
 )
 
-// fakeClickHouse counts INSERT requests and /ping requests and fails with 500
-// until "up" is set.
+// insertRecord captures one INSERT request as the fake received it. The body
+// is kept raw (the fake never decodes it, so cached-format bodies cannot
+// break it).
+type insertRecord struct {
+	query string
+	token string
+	body  []byte
+}
+
+// fakeClickHouse counts INSERT requests and /ping requests, records every
+// INSERT, and fails with 500 until "up" is set.
 type fakeClickHouse struct {
 	up      atomic.Bool
 	inserts atomic.Int64
 	pings   atomic.Int64
+
+	mu      sync.Mutex
+	records []insertRecord
 }
 
 func (f *fakeClickHouse) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -40,9 +53,17 @@ func (f *fakeClickHouse) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	f.inserts.Add(1)
 	body, _ := io.ReadAll(r.Body)
-	_ = body
+
+	f.mu.Lock()
+	f.records = append(f.records, insertRecord{
+		query: r.URL.Query().Get("query"),
+		token: r.URL.Query().Get("insert_deduplication_token"),
+		body:  body,
+	})
+	f.mu.Unlock()
+
+	f.inserts.Add(1)
 	if !f.up.Load() {
 		w.WriteHeader(http.StatusInternalServerError)
 		_, _ = io.WriteString(w, "download is overloaded")
@@ -50,6 +71,38 @@ func (f *fakeClickHouse) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = io.WriteString(w, "\nOk.\n")
+}
+
+// snapshot returns a copy of all INSERT records received so far.
+func (f *fakeClickHouse) snapshot() []insertRecord {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]insertRecord(nil), f.records...)
+}
+
+// countRowBinaryRows counts the point records in a RowBinary body by reading
+// it back with helper/RowBinary (mirrors how writeSpoolFile/writeFile produce
+// point files). Only points-uploader bodies are in this format; tests of the
+// other uploader types assert via existsCache instead.
+func countRowBinaryRows(t *testing.T, body []byte) int {
+	t.Helper()
+	require := require.New(t)
+
+	path := filepath.Join(t.TempDir(), "body.bin")
+	require.NoError(os.WriteFile(path, body, 0644))
+
+	reader, err := RowBinary.NewReader(path, false)
+	require.NoError(err)
+	defer reader.Close()
+
+	n := 0
+	for {
+		if _, err := reader.ReadRecord(); err != nil {
+			break
+		}
+		n++
+	}
+	return n
 }
 
 func testPoint() point {
@@ -83,13 +136,18 @@ func writeSpoolFile(t *testing.T, path string) {
 	require.NoError(t, err)
 }
 
-func newTestBase(t *testing.T, url string) (*Base, string) {
+// newTestBase creates a Base for tests with the same batching defaults
+// Config.Parse applies in production. opts adjust the config afterwards
+// (e.g. to disable batching or the dedup token); existing 2-arg calls keep
+// the defaults.
+func newTestBase(t *testing.T, url string, opts ...func(*Config)) (*Base, string) {
 	t.Helper()
 
 	root := t.TempDir()
 	uploadDir := filepath.Join(root, "graphite")
 	require.NoError(t, os.Mkdir(uploadDir, 0755))
 
+	tokenEnabled := true
 	base := &Base{
 		path:    uploadDir,
 		name:    "graphite",
@@ -101,10 +159,18 @@ func newTestBase(t *testing.T, url string) (*Base, string) {
 			URL:       url,
 			client:    &http.Client{Timeout: 5 * time.Second},
 			Threads:   1,
+			// same defaults as Config.Parse applies in production
+			MaxFilesPerInsert:        100,
+			MaxBytesPerInsert:        config.Size(256 << 20),
+			InsertDeduplicationToken: &tokenEnabled,
 		},
 		backoff: newBackoff(50*time.Millisecond, 200*time.Millisecond),
 	}
 	base.backoff.noJitter = true
+
+	for _, opt := range opts {
+		opt(base.config)
+	}
 
 	return base, uploadDir
 }
@@ -201,10 +267,10 @@ func TestEnqueueDedup(t *testing.T) {
 	release := make(chan struct{})
 
 	base, _ := newTestBase(t, "http://unused.invalid")
-	base.handler = func(ctx context.Context, logger *zap.Logger, filename string) (uint64, error) {
+	base.handler = func(ctx context.Context, logger *zap.Logger, filenames []string) ([]string, uint64, error) {
 		calls.Add(1)
 		<-release
-		return 1, nil
+		return filenames, 1, nil
 	}
 	base.onFinished = func(name string) {}
 

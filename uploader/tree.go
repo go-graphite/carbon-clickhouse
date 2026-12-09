@@ -28,12 +28,17 @@ func NewTree(base *Base) *Tree {
 	return u
 }
 
-func (u *Tree) parseFile(filename string, out io.Writer) (uint64, map[string]bool, error) {
+// parseFile writes the tree records of one spool file to out. newSeries is
+// the batch-wide set of series this attempt has emitted (or that existsCache
+// already knows about is excluded via its own check): series it skips keep
+// the INSERT free of duplicates across the batch's files; it adds the
+// series it emits to the shared map.
+func (u *Tree) parseFile(filename string, out io.Writer, newSeries map[string]bool) (uint64, error) {
 	var n uint64
 
 	reader, err := RowBinary.NewReader(filename, false)
 	if err != nil {
-		return n, nil, err
+		return n, err
 	}
 	defer reader.Close()
 
@@ -43,8 +48,6 @@ func (u *Tree) parseFile(filename string, out io.Writer) (uint64, map[string]boo
 	if !u.config.TreeDate.IsZero() {
 		days = RowBinary.TimestampToDays(uint32(u.config.TreeDate.Unix()))
 	}
-
-	newSeries := make(map[string]bool)
 
 	var level, index, l int
 	var p []byte
@@ -93,7 +96,7 @@ LineLoop:
 		newSeries[string(name)] = true
 
 		if err = writePathLevel(name, level); err != nil {
-			return n, nil, err
+			return n, err
 		}
 
 		p = name
@@ -107,12 +110,12 @@ LineLoop:
 			newSeries[string(p[:index+1])] = true
 
 			if err = writePathLevel(p[:index+1], l); err != nil {
-				return n, nil, err
+				return n, err
 			}
 
 			p = p[:index]
 		}
 	}
 
-	return n, newSeries, nil
+	return n, nil
 }
