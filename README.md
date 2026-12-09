@@ -88,6 +88,8 @@ Without UTC date is required to run carbon-clickhouse and graphite-clickhouse in
 metric-prefix = "carbon.agents.{host}"
 # Endpoint for store internal carbon metrics. Valid values: "" or "local", "tcp://host:port", "udp://host:port"
 metric-endpoint = "local"
+# Set to false to disable internal metrics entirely (collector is not started)
+enabled = true
 # Interval of storing internal metrics. Like CARBON_METRIC_INTERVAL
 metric-interval = "1m0s"
 # GOMAXPROCS
@@ -143,7 +145,7 @@ url = "http://localhost:8123/"
 # compress-data enables gzip compression while sending to clickhouse
 compress-data = true
 timeout = "1m0s"
-# save zero value to Timestamp column (for point and posts-reverse tables)
+# save zero value to Timestamp column (for points, points-reverse and tagged tables)
 zero-timestamp = false
 # Combine spool files that are already queued into one INSERT, so a backlog
 # becomes few large INSERTs instead of many tiny parts (default 100;
@@ -165,6 +167,10 @@ threads = 1
 url = "http://localhost:8123/"
 timeout = "1m0s"
 cache-ttl = "12h0m0s"
+# Write tomorrow's daily index/tagged rows during the last part of the day
+# (spread per series), so midnight does not cause an insert burst; "0"
+# disables; must be >= 0 and < 24h; only index and tagged uploaders
+daily-prewrite = "1h"
 # Store hash of metric in memory instead of full metric name
 # Allowed values: "", "city64" (empty value - disabled)
 hash = ""
@@ -198,6 +204,7 @@ disable-daily-index = false
 # url = "http://localhost:8123/"
 # timeout = "1m0s"
 # cache-ttl = "12h0m0s"
+# daily-prewrite = "1h"  # see the same option in [upload.graphite_index] above
 # ignored-tagged-metrics = [
 #     "a.b.c.d",  # all tags (but __name__) will be ignored for metrics like a.b.c.d?tagName1=tagValue1&tagName2=tagValue2...
 #     "*",  # all tags (but __name__) will be ignored for all metrics; this is the only special case with wildcards
@@ -410,3 +417,133 @@ the HTTP client timeout for the whole request, including up to
 `max-bytes-per-insert` input bytes. Operators with big backlogs and large
 budgets may need to raise `timeout`; conversely, a big batch delays the first
 finished marker of the files it contains until the whole INSERT succeeds.
+
+## Daily index, caches and the day boundary
+
+The `index`, `tagged`, `tree` and `series` uploaders keep an in-memory cache
+(`cache-ttl`, e.g. the example `12h0m0s`) of metric names already written.
+For `index`, `tagged` and `series` the cache key contains the day, so a series
+row is written again when the day changes or when its cache entry expires (on
+the next received point of that series). The `tree` uploader's key is not
+day-based: a path prefix is written once, then rewritten only when its entry
+expires. The expiry worker runs only while `cache-ttl` is non-zero, and
+expiry times are jittered per key over the last 10% of `cache-ttl`, so series
+written in the same batch do not all expire (and get rewritten) in the same
+minute.
+
+Without pre-writing, every daily index row (a row for the new `Date`) lands
+in the first minutes after midnight — an insert burst exactly at the day
+boundary (see upstream #130). `daily-prewrite = "1h"` (default for the
+`index` and `tagged` uploaders; "0" disables; must be `>= 0` and `< 24h`)
+writes tomorrow's rows during the
+last part of the current day: each series gets a fixed, hash-based slot
+within the window and its next-day row goes out with the first point after
+that slot. Trade-off: a series that stops sending inside the window still
+shows up in tomorrow's index, without data for that day. Backfilled
+(old-timestamp) points are never pre-written — they must not create rows for
+days that have long passed.
+
+`disable-daily-index = true` (index uploader only) writes only the tree date
+(the `date` option; fixed `1970-02-12` by default) and no daily rows at all;
+that also disables pre-writing, and the cache then keys on the fixed tree
+date instead of the day, so tree rows are not rewritten at midnight either.
+
+Days are local midnight unless `[data] utc-date = true`.
+
+## Signals
+
+- `SIGUSR1` clears the in-memory caches of the cached uploaders (`index`,
+  `tagged`, `tree`, `series`). Send it after deleting rows from the
+  `graphite_index` / `graphite_tagged` tables: the caches then miss again and
+  every series is rewritten on its next point.
+- `SIGUSR2` and `SIGHUP` are ignored.
+- `SIGTERM` and `SIGINT` start a clean shutdown.
+
+## Recommended table schema
+
+These are recommendations only — codec sizes depend on your data, measure on
+your own load. Column names and types match the tables in "ClickHouse
+configuration" above:
+
+```sql
+CREATE TABLE graphite (
+  Path String CODEC(ZSTD(3)),
+  Value Float64 CODEC(Gorilla, LZ4),
+  Time UInt32 CODEC(DoubleDelta, LZ4),
+  Date Date CODEC(DoubleDelta, LZ4),
+  Timestamp UInt32 CODEC(DoubleDelta, LZ4)
+) ENGINE = GraphiteMergeTree('graphite_rollup')
+PARTITION BY toYYYYMMDD(Date)  -- or toYYYYMM(Date) for coarser partitions
+ORDER BY (Path, Time);
+```
+
+`Timestamp` is GraphiteMergeTree's version column. With
+`zero-timestamp = true` every `Timestamp` is 0 and DoubleDelta compresses it
+to almost nothing; the trade-off is that a point sent more than once with
+different values keeps an arbitrary one of them after merges (all versions
+are equal).
+
+For `graphite_index` and `graphite_tagged`, whose daily rows are written once
+per series per day, `PARTITION BY toYYYYMM(Date)` keeps the partition count
+low (as in the example tables above).
+
+## Sharded / distributed setups
+
+carbon-clickhouse writes to whatever table its uploaders point at. The usual
+sharded layout: run carbon-clickhouse per shard with the uploader table set
+to a local `ReplicatedGraphiteMergeTree` (or plain `GraphiteMergeTree`) table,
+and serve reads through a `Distributed` table over those local tables:
+
+```sql
+-- per shard, e.g. created with "ON CLUSTER <cluster name>"
+CREATE TABLE graphite.graphite_local (
+  Path String,
+  Value Float64,
+  Time UInt32,
+  Date Date,
+  Timestamp UInt32
+) ENGINE = ReplicatedGraphiteMergeTree('/clickhouse/tables/{shard}/graphite', '{replica}', 'graphite_rollup')
+PARTITION BY toYYYYMM(Date)
+ORDER BY (Path, Time);
+
+-- read entrypoint over the local tables of all shards
+CREATE TABLE graphite.graphite_all AS graphite.graphite_local
+ENGINE = Distributed(cluster, currentDatabase(), graphite_local, rand());
+```
+
+Note that `insert-deduplication-token` deduplication (see "Insert batching and
+deduplication") only applies to `Replicated*MergeTree` target tables (or
+non-replicated `MergeTree` with `non_replicated_deduplication_window > 0`).
+
+In graphite-clickhouse, point a `[[data-table]]` at the `Distributed` table
+for queries, but a `Distributed` table has no `GraphiteMergeTree` engine for
+`rollup-conf = "auto"` to read rules from, so set `rollup-auto-table` to the
+local `GraphiteMergeTree` table:
+
+```toml
+[[data-table]]
+table = "graphite.graphite_all"
+rollup-conf = "auto"
+rollup-auto-table = "graphite.graphite_local"
+```
+
+## Log rotation
+
+See `deploy/root/etc/logrotate.d/carbon-clickhouse` for a ready-made
+logrotate config (daily, 100 MB, keep 10). Plain logrotate (move-and-create,
+no `copytruncate`) works: the log writer re-checks whether the open file's
+inode still matches the file at the configured path — if the inode differs
+(the log was moved/renamed) or the path is gone (unlinked), it reopens /
+recreates the log and keeps appending to the new file. The re-check is
+gated to about once per second across writes and a background ticker, so at
+most a short tail of lines may still land in the rotated file. The periods
+are tunable with `timeout` and `interval` query parameters on the `file`
+setting in `[logging]`, e.g. `file = "/var/log/carbon-clickhouse/carbon-clickhouse.log?interval=5s"`.
+
+## Several listeners per protocol
+
+Each receiver binds a single address (`listen`); listening on several ports
+or addresses for the same protocol is not supported. If you need that, put a
+proxy such as haproxy in front of carbon-clickhouse and let it bind the extra
+ports/addresses and forward to the single receiver listener.
+

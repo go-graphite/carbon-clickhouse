@@ -140,7 +140,7 @@ func (u *Tagged) parseName(name string, days uint16, version uint32,
 		RowBinary.SIZE_INT64 + len(mPath) +
 		RowBinary.SIZE_INT64 + len(name) +
 		RowBinary.SIZE_INT64 + //  tagsBuf.Len() not known at this step
-		RowBinary.SIZE_INT16 //version
+		RowBinary.SIZE_INT32 // version (UInt32)
 
 	// don't upload any other tag but __name__
 	// if either main metric (m.Path) or each metric (*) is ignored
@@ -150,7 +150,7 @@ func (u *Tagged) parseName(name string, days uint16, version uint32,
 			RowBinary.SIZE_INT64 + len(t) +
 			RowBinary.SIZE_INT64 + len(name) +
 			RowBinary.SIZE_INT64 + // tagsBuf.Len() not known at this step
-			RowBinary.SIZE_INT16 //version
+			RowBinary.SIZE_INT32 // version (UInt32)
 
 		if sizeTags >= tagsBuff.wb.FreeSize() {
 			return errBufOverflow
@@ -222,7 +222,10 @@ func (u *Tagged) parseFile(filename string, out io.Writer, newSeries map[string]
 	var err error
 	var n uint64
 
-	version := uint32(time.Now().Unix())
+	var version uint32
+	if !u.config.ZeroTimestamp {
+		version = uint32(time.Now().Unix())
+	}
 
 	reader, err = RowBinary.NewReader(filename, false)
 	if err != nil {
@@ -238,7 +241,36 @@ func (u *Tagged) parseFile(filename string, out io.Writer, newSeries map[string]
 		hashFunc = keepOriginal
 	}
 
-LineLoop:
+	// Pre-write the next day's rows during the window before the day
+	// boundary (upstream #130).
+	window := u.config.DailyPrewrite.Value()
+
+	// emit writes the rows of one cache key unless the series is already
+	// known for this key. Runs for the point's own day AND, when due, for
+	// the pre-written next day: even when the own-day key is already cached,
+	// because exactly that series is the one that has tomorrow pre-written.
+	emit := func(key, nameStr string, days uint16) error {
+		if u.existsCache.Exists(key) {
+			return nil
+		}
+		if newSeries[key] {
+			// already processed
+			return nil
+		}
+		n++
+		if err := u.parseName(nameStr, days, version, tagsBuf); err != nil {
+			u.logger.Warn("parse",
+				zap.String("metric", nameStr), zap.String("type", "tagged"), zap.String("name", filename), zap.Error(err),
+			)
+			return nil
+		}
+		if _, err := out.Write(tagsBuf.wb.Bytes()); err != nil {
+			return err
+		}
+		newSeries[key] = true
+		return nil
+	}
+
 	for {
 		name, err := reader.ReadRecord()
 		if err != nil { // io.EOF or corrupted file
@@ -253,29 +285,22 @@ LineLoop:
 		nameStr := unsafeString(name)
 
 		days := reader.Days()
-		key := strconv.Itoa(int(days)) + ":" + hashFunc(nameStr)
-		if u.existsCache.Exists(key) {
-			continue LineLoop
-		}
-
-		if newSeries[key] {
-			// already processed
-			continue LineLoop
-		}
-
-		n++
-
-		if err = u.parseName(nameStr, days, version, tagsBuf); err != nil {
-			u.logger.Warn("parse",
-				zap.String("metric", nameStr), zap.String("type", "tagged"), zap.String("name", filename), zap.Error(err),
-			)
-			continue LineLoop
-		} else if _, err = out.Write(tagsBuf.wb.Bytes()); err != nil {
+		// the point's own day
+		if err := emit(strconv.Itoa(int(days))+":"+hashFunc(nameStr), nameStr, days); err != nil {
 			return n, err
 		}
-		// tagsBuf.wb.Reset()
-		// tagsBuf.tagsBuf.Reset()
-		newSeries[key] = true
+
+		// pre-write tomorrow's rows near the day boundary; the new day's
+		// keys are then cached at midnight, so only series not seen in the
+		// window are written then
+		if window > 0 {
+			if prewriteDue(nameStr, reader.Timestamp(), days, window, u.now()) {
+				nextKey := strconv.Itoa(int(days+1)) + ":" + hashFunc(nameStr)
+				if err := emit(nextKey, nameStr, days+1); err != nil {
+					return n, err
+				}
+			}
+		}
 	}
 
 	return n, nil

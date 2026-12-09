@@ -164,7 +164,44 @@ func (u *Index) parseFile(filename string, out io.Writer, newSeries map[string]b
 		hashFunc = keepOriginal
 	}
 
-LineLoop:
+	// Pre-write the next day's rows during the window before the day
+	// boundary, only when the daily index is enabled (upstream #130).
+	prewrite := !u.config.DisableDailyIndex && u.config.DailyPrewrite.Value() > 0
+
+	// emit writes the rows of one cache key (tree + daily rows, tree only
+	// when the daily index is disabled), unless the series is already known
+	// for this key. Runs for the point's own day AND, when due, for the
+	// pre-written next day: even when the own-day key is already cached,
+	// because exactly that series is the one that has tomorrow pre-written.
+	emit := func(key, nameStr string, name []byte, days uint16) error {
+		if u.existsCache.Exists(key) {
+			return nil
+		}
+		if newSeries[key] {
+			return nil
+		}
+		newSeries[stringutils.Clone(key)] = true
+		n++
+
+		// reverse only for series that are written, not for every cached point
+		if len(name) > len(indexBuf.reverseName) {
+			indexBuf.reverseName = make([]byte, len(name)*2)
+		}
+		reverseName := indexBuf.reverseName[:len(name)]
+		RowBinary.ReverseBytesTo(reverseName, name)
+
+		if err := u.parseName(name, reverseName, treeDate, days, version, u.config.DisableDailyIndex, indexBuf); err != nil {
+			u.logger.Warn("parse",
+				zap.String("metric", nameStr), zap.String("type", "index"), zap.String("name", filename), zap.Error(err),
+			)
+			return nil
+		}
+		if _, err := out.Write(indexBuf.wb.Bytes()); err != nil {
+			return err
+		}
+		return nil
+	}
+
 	for {
 		name, err := reader.ReadRecord()
 		if err != nil { // io.EOF or corrupted file
@@ -177,44 +214,40 @@ LineLoop:
 		}
 
 		nameStr := unsafeString(name)
+		// With the daily index disabled all rows get the fixed treeDate, so
+		// key with it instead of the point's day: the key then no longer
+		// changes at midnight and each series' tree rows are not rewritten
+		// at the day change. (upstream #130)
+		days := reader.Days()
+		keyDate := uint64(days)
+		if u.config.DisableDailyIndex {
+			keyDate = uint64(treeDate)
+		}
 		indexBuf.key.Reset()
-		indexBuf.key.WriteUint(uint64(reader.Days()), 10)
+		indexBuf.key.WriteUint(keyDate, 10)
 		indexBuf.key.WriteByte(':')
 		indexBuf.key.WriteString(hashFunc(nameStr))
 		key := indexBuf.key.String()
 
-		if u.existsCache.Exists(key) {
-			continue LineLoop
-		}
-
-		if newSeries[key] {
-			continue LineLoop
-		}
-
-		newSeries[stringutils.Clone(key)] = true
-
-		n++
-		days := reader.Days()
-
-		l := len(name)
-		if l > len(indexBuf.reverseName) {
-			indexBuf.reverseName = make([]byte, len(name)*2)
-		}
-		reverseName := indexBuf.reverseName[:len(name)]
-		RowBinary.ReverseBytesTo(reverseName, name)
-
-		err = u.parseName(name, reverseName, treeDate, days, version, u.config.DisableDailyIndex, indexBuf)
-		if err != nil {
-			u.logger.Warn("parse",
-				zap.String("metric", nameStr), zap.String("type", "index"), zap.String("name", filename), zap.Error(err),
-			)
-			continue LineLoop
-		}
-
-		// Write data
-		_, err = out.Write(indexBuf.wb.Bytes())
-		if err != nil {
+		// the point's own day
+		if err := emit(key, nameStr, name, days); err != nil {
 			return n, err
+		}
+
+		// pre-write tomorrow's rows near the day boundary; the new day's
+		// keys are then cached at midnight, so only series not seen in the
+		// window are written then
+		if prewrite {
+			ts := reader.Timestamp()
+			if prewriteDue(nameStr, ts, days, u.config.DailyPrewrite.Value(), u.now()) {
+				indexBuf.key.Reset()
+				indexBuf.key.WriteUint(uint64(days)+1, 10)
+				indexBuf.key.WriteByte(':')
+				indexBuf.key.WriteString(hashFunc(nameStr))
+				if err := emit(indexBuf.key.String(), nameStr, name, days+1); err != nil {
+					return n, err
+				}
+			}
 		}
 	}
 

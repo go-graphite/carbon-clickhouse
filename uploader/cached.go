@@ -23,11 +23,13 @@ type cached struct {
 	*Base
 	existsCache CMap // store known keys and don't load it to clickhouse tree
 	parser      func(filename string, out io.Writer, newSeries map[string]bool) (uint64, error)
-	expired     uint32 // atomic counter
+	now         func() time.Time // time source for pre-write decisions; overridden in tests
+	expired     uint32           // atomic counter
 }
 
 func newCached(base *Base) *cached {
 	u := &cached{Base: base}
+	u.now = time.Now
 	u.Base.handler = u.upload
 	u.existsCache = NewCMap()
 	u.query = fmt.Sprintf("%s (Date, Level, Path, Version)", u.config.TableName)
@@ -160,7 +162,9 @@ Loop:
 	}
 
 	// commit new series, once the whole batch succeeded
-	u.existsCache.Merge(newSeries, startTime.Unix())
+	// entries inserted together expire spread over the last 10% of
+	// cache-ttl instead of all in the same minute (upstream #130)
+	u.existsCache.Merge(newSeries, startTime.Unix(), int64(u.config.CacheTTL.Value()/time.Second/10))
 
 	return survivors, n, nil
 }

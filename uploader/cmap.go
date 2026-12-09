@@ -88,9 +88,16 @@ func (m CMap) Add(key string, value int64) {
 	shard.Unlock()
 }
 
-func (m CMap) Merge(keys map[string]bool, value int64) {
-	for key, _ := range keys {
-		m.Add(key, value)
+// Merge inserts all keys with the given value. When spread > 0 each value is
+// jittered by fnv32(key) % spread, so entries inserted together do not all
+// expire in the same minute (upstream #130).
+func (m CMap) Merge(keys map[string]bool, value int64, spread int64) {
+	for key := range keys {
+		v := value
+		if spread > 0 {
+			v -= int64(fnv32(key) % uint32(spread))
+		}
+		m.Add(key, v)
 	}
 }
 

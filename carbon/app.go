@@ -459,7 +459,7 @@ func (app *App) Start() (err error) {
 // Reset cache in uploaders
 func (app *App) Reset() {
 	logger := zapwriter.Logger("app")
-	logger.Info("HUP received")
+	logger.Info("resetting uploader caches")
 
 	for n, u := range app.Uploaders {
 		if v, ok := u.(uploader.UploaderWithReset); ok {
