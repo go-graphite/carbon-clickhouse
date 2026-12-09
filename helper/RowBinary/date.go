@@ -21,12 +21,35 @@ func init() {
 	end := time.Now().UTC().Add(10 * 365 * 24 * time.Hour)
 
 	t := time.Date(1970, 1, 1, 0, 0, 0, 0, time.UTC)
-	for t.Before(end) {
-		ts := time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.Local).Unix()
-		daysTimestampStart = append(daysTimestampStart, ts)
+	for d := 0; t.Before(end); d++ {
+		daysTimestampStart = append(daysTimestampStart, dayStart(t, d))
 		t = t.Add(24 * time.Hour)
 	}
 	SetDefaultDate()
+}
+
+// dayStart returns the first second whose local date (as SlowTimestampToDays
+// sees it) is day d or later. Local midnight usually is that second, but where
+// a zone transition skips midnight or a whole day, time.Date may normalize to
+// a second of the previous date; search around it then.
+func dayStart(t time.Time, d int) int64 {
+	ts := time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.Local).Unix()
+	if ts > 0 && int(SlowTimestampToDays(uint32(ts))) == d && int(SlowTimestampToDays(uint32(ts-1))) < d {
+		return ts
+	}
+	lo, hi := ts-2*86400, ts+2*86400
+	if lo < 0 {
+		lo = 0
+	}
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		if int(SlowTimestampToDays(uint32(mid))) >= d {
+			hi = mid
+		} else {
+			lo = mid + 1
+		}
+	}
+	return lo
 }
 
 // PrecalcTimestampToDays is broken, not always UTC, like SlowTimestampToDays
