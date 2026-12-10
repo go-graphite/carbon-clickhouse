@@ -29,7 +29,6 @@ type Base struct {
 		pastDropped           uint64 // atomic
 		tooLongDropped        uint64 // atomic
 		blacklistRegexDropped uint64 // atomic
-		bufferExceededDropped uint64 // atomic
 	}
 	droppedList        [droppedListSize]string
 	droppedListNext    int
@@ -157,8 +156,6 @@ func (base *Base) SendStat(send func(metric string, value float64), fields ...st
 			sendUint64Counter(send, f, &base.stat.tooLongDropped)
 		case "blacklistRegexDropped":
 			sendUint64Counter(send, f, &base.stat.blacklistRegexDropped)
-		case "bufferExceededDropped":
-			sendUint64Counter(send, f, &base.stat.bufferExceededDropped)
 		case "errors":
 			sendUint64Counter(send, f, &base.stat.errors)
 		case "active":

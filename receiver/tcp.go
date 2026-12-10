@@ -28,7 +28,7 @@ func (rcv *TCP) Addr() net.Addr {
 }
 
 func (rcv *TCP) Stat(send func(metric string, value float64)) {
-	rcv.SendStat(send, "metricsReceived", "errors", "active", "futureDropped", "pastDropped", "tooLongDropped", "blacklistRegexDropped", "bufferExceededDropped")
+	rcv.SendStat(send, "metricsReceived", "errors", "active", "futureDropped", "pastDropped", "tooLongDropped", "blacklistRegexDropped")
 }
 
 func (rcv *TCP) handleReadError(err error, logger *zap.Logger, buf *Buffer) {
@@ -67,6 +67,7 @@ func (rcv *TCP) HandleConnection(conn net.Conn) {
 
 	var n int
 	var err error
+	var metrics_dropped uint64 = 0
 
 	for {
 		if rcv.readTimeoutSeconds == 0 {
@@ -86,9 +87,8 @@ func (rcv *TCP) HandleConnection(conn net.Conn) {
 		chunkSize := bytes.LastIndexByte(buffer.Body[:buffer.Used], '\n') + 1
 
 		if chunkSize == 0 && buffer.Used == len(buffer.Body) {
-			atomic.AddUint64(&rcv.stat.bufferExceededDropped, 1)
-			logger.Warn("dropping metric because it exceeds buffer size",
-				zap.Int("buffer_size", len(buffer.Body)))
+			atomic.AddUint64(&rcv.stat.tooLongDropped, 1)
+			metrics_dropped += 1
 			// drain from connection until newline, keeping data after it
 			for {
 				buffer.Used, err = conn.Read(buffer.Body[:])
@@ -125,6 +125,12 @@ func (rcv *TCP) HandleConnection(conn net.Conn) {
 			buffer = newBuffer
 		}
 	}
+
+	if metrics_dropped != 0 {
+		logger.Warn("dropped metrics from connection because they exceed buffer size",
+			zap.Int("buffer_size", len(buffer.Body)), zap.Uint64("metrics_dropped", metrics_dropped))
+	}
+
 }
 
 // Listen bind port. Receive messages and send to out channel
