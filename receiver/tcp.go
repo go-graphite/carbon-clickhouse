@@ -31,6 +31,17 @@ func (rcv *TCP) Stat(send func(metric string, value float64)) {
 	rcv.SendStat(send, "metricsReceived", "errors", "active", "futureDropped", "pastDropped", "tooLongDropped", "blacklistRegexDropped")
 }
 
+func (rcv *TCP) handleReadError(err error, logger *zap.Logger, buf *Buffer) {
+	if err == io.EOF {
+		if buf.Used > 0 {
+			logger.Warn("unfinished line", zap.String("line", string(buf.Body[:buf.Used])))
+		}
+	} else {
+		atomic.AddUint64(&rcv.stat.errors, 1)
+		logger.Error("read failed", zap.Error(err))
+	}
+}
+
 func (rcv *TCP) HandleConnection(conn net.Conn) {
 	atomic.AddInt64(&rcv.stat.active, 1)
 	defer atomic.AddInt64(&rcv.stat.active, -1)
@@ -56,6 +67,8 @@ func (rcv *TCP) HandleConnection(conn net.Conn) {
 
 	var n int
 	var err error
+	var metrics_dropped uint64 = 0
+	var skipping bool = false
 
 	for {
 		if rcv.readTimeoutSeconds == 0 {
@@ -64,23 +77,30 @@ func (rcv *TCP) HandleConnection(conn net.Conn) {
 			conn.SetReadDeadline(time.Now().Add(time.Duration(rcv.readTimeoutSeconds) * time.Second))
 		}
 		n, err = conn.Read(buffer.Body[buffer.Used:])
-		conn.SetDeadline(time.Time{})
 		buffer.Used += n
 		buffer.Time = uint32(time.Now().Unix())
 
 		if err != nil {
-			if err == io.EOF {
-				if buffer.Used > 0 {
-					logger.Warn("unfinished line", zap.String("line", string(buffer.Body[:buffer.Used])))
-				}
-			} else {
-				atomic.AddUint64(&rcv.stat.errors, 1)
-				logger.Error("read failed", zap.Error(err))
-			}
+			rcv.handleReadError(err, logger, buffer)
 			break
 		}
 
 		chunkSize := bytes.LastIndexByte(buffer.Body[:buffer.Used], '\n') + 1
+		if skipping && chunkSize > 0 {
+			idx := bytes.IndexByte(buffer.Body[:buffer.Used], '\n')
+			// skip the oversized line including \n, keep remainder
+			copy(buffer.Body[:], buffer.Body[idx+1:buffer.Used])
+			chunkSize = bytes.LastIndexByte(buffer.Body[:buffer.Used], '\n') + 1
+			buffer.Used = buffer.Used - idx - 1
+			skipping = false
+		} else if chunkSize == 0 && buffer.Used == len(buffer.Body) {
+			// drain from connection until newline, keeping data after it
+			skipping = true
+			buffer.Used = 0
+			atomic.AddUint64(&rcv.stat.tooLongDropped, 1)
+			metrics_dropped += 1
+			continue
+		}
 
 		if chunkSize > 0 {
 			newBuffer := GetBuffer()
@@ -95,6 +115,12 @@ func (rcv *TCP) HandleConnection(conn net.Conn) {
 			buffer = newBuffer
 		}
 	}
+
+	if metrics_dropped != 0 {
+		logger.Warn("dropped metrics from connection because they exceed buffer size",
+			zap.Int("buffer_size", len(buffer.Body)), zap.Uint64("metrics_dropped", metrics_dropped))
+	}
+
 }
 
 // Listen bind port. Receive messages and send to out channel

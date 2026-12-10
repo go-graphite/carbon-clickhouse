@@ -3,9 +3,12 @@ package receiver
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"net"
 	"runtime"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,6 +18,88 @@ import (
 	"github.com/lomik/carbon-clickhouse/helper/tests"
 	"github.com/msaf1980/go-stringutils"
 )
+
+func TestTCPLongLine(t *testing.T) {
+	writeChan := make(chan *RowBinary.WriteBuffer)
+	address, err := tests.GetFreeTCPPort("")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tcp, err := New(
+		"tcp://"+address,
+		tags.DisabledTagConfig(),
+		ParseThreads(2),
+		WriteChan(writeChan),
+		DropFuture(uint32(0)),
+		DropPast(uint32(0)),
+		DropLongerThan(0),
+		ReadTimeout(uint32(0)),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	wg.Add(1)
+	var collected int64
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case b := <-writeChan:
+				atomic.AddInt64(&collected, 1)
+				b.Release()
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+
+	conn, err := net.DialTimeout("tcp", address, time.Second)
+	if err != nil {
+		tcp.Stop()
+		cancel()
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	bufSize := len(GetBuffer().Body)
+	var longLine bytes.Buffer
+	longLine.Grow(bufSize*2 + 128)
+	longLine.WriteString(strings.Repeat("a", bufSize*2))
+	longLine.WriteString("\n")
+	longLine.WriteString("test.metric.longline1 42.0 ")
+	longLine.WriteString(fmt.Sprint(time.Now().Unix()))
+	longLine.WriteString("\n")
+
+	if _, err = conn.Write(longLine.Bytes()); err != nil {
+		tcp.Stop()
+		cancel()
+		t.Fatal(err)
+	}
+
+	time.Sleep(500 * time.Millisecond)
+
+	if err = conn.Close(); err != nil {
+		tcp.Stop()
+		cancel()
+		t.Fatal(err)
+	}
+
+	time.Sleep(500 * time.Millisecond)
+
+	cancel()
+	tcp.Stop()
+	wg.Wait()
+
+	// The oversized line (bufSize*2 'a's up to the first \n) is dropped,
+	// but the data after \n (test.metric.longline1) is preserved
+	if collected != 1 {
+		t.Errorf("expected 1 input from writeChan (oversized line dropped, remainder preserved), got %d", collected)
+	}
+}
 
 func TestTCP(t *testing.T) {
 	writeChan := make(chan *RowBinary.WriteBuffer)
