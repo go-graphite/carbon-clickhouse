@@ -479,7 +479,6 @@ func TestPlainParseBufferSpaceDiscipline(t *testing.T) {
 			t.Fatalf("metricsReceived = %d, want 0", got)
 		}
 		if len(sink.bufs) != 0 {
-			sink.points(t, "a", 1, now)
 			t.Fatalf("%d buffer(s) flushed for a dropped point, want 0", len(sink.bufs))
 		}
 	})
@@ -510,6 +509,93 @@ func TestPlainParseBufferSpaceDiscipline(t *testing.T) {
 		}
 		if got := sink.points(t, "a?t="+strings.Repeat("%25", 100000), 1, now); got != 1 {
 			t.Fatalf("%d points flushed, want 1", got)
+		}
+	})
+
+	// The exact drop threshold: 'a;t=' + 174,744 '%' escapes to a 524,236
+	// byte name, exactly within WriteBufferSize-50 (524,238); one more '%'
+	// escapes to 524,239 bytes and must be dropped. Both boundaries are
+	// pinned so the -50 slack cannot regress in either direction.
+	t.Run("exact threshold boundary", func(t *testing.T) {
+		for _, tc := range []struct {
+			percents int
+			wantKept bool
+		}{
+			{174744, true},  // escaped name 524,236 <= 524,238: kept
+			{174745, false}, // escaped name 524,239 > 524,238: dropped
+		} {
+			b := GetBuffer()
+			b.Time = now
+			b.Write([]byte("a;t=" + strings.Repeat("%", tc.percents) + " 1 -1\n"))
+
+			writeChan := make(chan *RowBinary.WriteBuffer, 4)
+			base := newPlainTestBase(writeChan)
+
+			sink := newWriteBufferSink(writeChan)
+			var tagBuf tags.GraphiteBuf
+			tagBuf.Resize(128, 4096)
+			base.PlainParseBuffer(context.Background(), b, &tagBuf)
+			close(writeChan)
+			sink.wg.Wait()
+			b.Release()
+
+			if tc.wantKept {
+				if got := atomic.LoadUint64(&base.stat.errors); got != 0 {
+					t.Fatalf("%d percents: errors = %d, want 0", tc.percents, got)
+				}
+				if got := sink.points(t, "a?t="+strings.Repeat("%25", tc.percents), 1, now); got != 1 {
+					t.Fatalf("%d percents: %d points flushed, want 1", tc.percents, got)
+				}
+			} else {
+				if got := atomic.LoadUint64(&base.stat.errors); got != 1 {
+					t.Fatalf("%d percents: errors = %d, want 1", tc.percents, got)
+				}
+				if len(sink.bufs) != 0 {
+					t.Fatalf("%d percents: %d buffer(s) flushed for a dropped point, want 0", tc.percents, len(sink.bufs))
+				}
+			}
+		}
+	})
+
+	// A cancelled context must unblock the mid-buffer handoff: with an
+	// unbuffered writeChan nobody reads, the second large point cannot fit
+	// the current buffer, and the parser must take the ctx.Done() branch,
+	// release the buffer and return instead of blocking forever. It returns
+	// before the stat accounting, so nothing may be counted.
+	t.Run("cancelled context unblocks handoff", func(t *testing.T) {
+		b := GetBuffer()
+		b.Time = now
+		b.Write([]byte("a;t=" + strings.Repeat("%", 100000) + " 1 -1\n"))
+		b.Write([]byte("b;t=" + strings.Repeat("%", 100000) + " 1 -1\n"))
+
+		// unbuffered, no consumer: the send blocks and only ctx.Done() is ready
+		writeChan := make(chan *RowBinary.WriteBuffer)
+		base := newPlainTestBase(writeChan)
+
+		var tagBuf tags.GraphiteBuf
+		tagBuf.Resize(128, 4096)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		done := make(chan struct{})
+		go func() {
+			base.PlainParseBuffer(ctx, b, &tagBuf)
+			close(done)
+		}()
+
+		select {
+		case <-done:
+			// returned instead of blocking on the send: the property holds
+		case <-time.After(5 * time.Second):
+			t.Fatal("PlainParseBuffer did not return on a cancelled context (blocked on writeChan send)")
+		}
+		b.Release()
+
+		if got := atomic.LoadUint64(&base.stat.metricsReceived); got != 0 {
+			t.Fatalf("metricsReceived = %d, want 0 (cancelled return skips accounting)", got)
+		}
+		if got := atomic.LoadUint64(&base.stat.errors); got != 0 {
+			t.Fatalf("errors = %d, want 0", got)
 		}
 	})
 }

@@ -170,6 +170,7 @@ MainLoop:
 	case base.writeChan <- wb:
 		// pass
 	case <-ctx.Done():
+		wb.Release()
 		return
 	}
 }
