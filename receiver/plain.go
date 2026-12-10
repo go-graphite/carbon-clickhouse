@@ -122,8 +122,6 @@ MainLoop:
 		name, value, timestamp, err := base.PlainParseLine(b.Body[offset:offset+lineEnd+1], b.Time, buf)
 		offset += lineEnd + 1
 
-		// @TODO: check required buffer size, get new
-
 		if err != nil {
 			errorCount++
 			// @TODO: log error
@@ -134,7 +132,24 @@ MainLoop:
 			continue MainLoop
 		}
 
+		// a name that cannot fit an empty write buffer is dropped, never written
+		if len(name) > RowBinary.WriteBufferSize-50 {
+			errorCount++
+			// @TODO: log error
+			continue MainLoop
+		}
+
 		// write result to buffer for clickhouse
+		if !wb.CanWriteGraphitePoint(len(name)) {
+			select {
+			case base.writeChan <- wb:
+				wb = RowBinary.GetWriteBuffer()
+			case <-ctx.Done():
+				wb.Release()
+				return
+			}
+		}
+
 		wb.WriteGraphitePoint(name, value, timestamp, b.Time)
 		metricCount++
 	}
