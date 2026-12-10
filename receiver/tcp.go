@@ -68,6 +68,7 @@ func (rcv *TCP) HandleConnection(conn net.Conn) {
 	var n int
 	var err error
 	var metrics_dropped uint64 = 0
+	var skipping bool = false
 
 	for {
 		if rcv.readTimeoutSeconds == 0 {
@@ -85,31 +86,20 @@ func (rcv *TCP) HandleConnection(conn net.Conn) {
 		}
 
 		chunkSize := bytes.LastIndexByte(buffer.Body[:buffer.Used], '\n') + 1
-
-		if chunkSize == 0 && buffer.Used == len(buffer.Body) {
+		if skipping && chunkSize > 0 {
+			idx := bytes.IndexByte(buffer.Body[:buffer.Used], '\n')
+			// skip the oversized line including \n, keep remainder
+			copy(buffer.Body[:], buffer.Body[idx+1:buffer.Used])
+			chunkSize = bytes.LastIndexByte(buffer.Body[:buffer.Used], '\n') + 1
+			buffer.Used = buffer.Used - idx - 1
+			skipping = false
+		} else if chunkSize == 0 && buffer.Used == len(buffer.Body) {
+			// drain from connection until newline, keeping data after it
+			skipping = true
+			buffer.Used = 0
 			atomic.AddUint64(&rcv.stat.tooLongDropped, 1)
 			metrics_dropped += 1
-			// drain from connection until newline, keeping data after it
-			for {
-				buffer.Used, err = conn.Read(buffer.Body[:])
-				if err != nil {
-					rcv.handleReadError(err, logger, buffer)
-					break
-				}
-				if buffer.Used > 0 {
-					if idx := bytes.IndexByte(buffer.Body[:buffer.Used], '\n'); idx >= 0 {
-						// skip the oversized line including \n, keep remainder
-						copy(buffer.Body[:], buffer.Body[idx+1:buffer.Used])
-						buffer.Used = buffer.Used - idx - 1
-						break
-					}
-				}
-			}
-			if err != nil {
-				// error is handled before
-				break
-			}
-			chunkSize = bytes.LastIndexByte(buffer.Body[:buffer.Used], '\n') + 1
+			continue
 		}
 
 		if chunkSize > 0 {
