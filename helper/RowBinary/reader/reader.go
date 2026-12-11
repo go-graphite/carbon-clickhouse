@@ -10,6 +10,7 @@ import (
 
 var ErrUvarintOverflow = errors.New("varint overflow")
 var ErrUnexpectedEnd = errors.New("unexpected end")
+var ErrLengthOverflow = errors.New("length overflow")
 
 func CheckError(err error) error {
 	if err == io.EOF {
@@ -51,6 +52,10 @@ func NewReader(rdr io.Reader) *Reader {
 }
 
 func (r *Reader) read(want int) ([]byte, error) {
+	if want < 0 || want > len(r.buf) {
+		return nil, ErrLengthOverflow
+	}
+
 	if n, err := io.ReadFull(r.wrapped, r.buf[0:want]); err != nil {
 		return nil, err
 	} else if n < want {
