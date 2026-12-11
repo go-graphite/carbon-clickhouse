@@ -687,3 +687,201 @@ func TestIndexParseName_Overflow(t *testing.T) {
 	err := u.parseName(name, indexBuf.reverseName, treeDate, days, version, u.config.DisableDailyIndex, indexBuf)
 	assert.Equal(t, errBufOverflow, err)
 }
+
+// TestIndexParseNameBounds checks the parseName size guard against the rows it
+// actually writes: the tree and reverse tree rows, the two daily rows unless the
+// daily index is disabled, and one row per ancestor level, each of them behind
+// its own varint length prefix. A guard that counted too few copies let a name
+// of 131060 to 262133 bytes truncate inside WriteBytes and panic in the
+// WriteUint32 that follows, so such a name must be rejected with errBufOverflow
+// while a name that fits must still be written in full.
+func TestIndexParseNameBounds(t *testing.T) {
+	base := &Base{
+		queue:   make(chan string, 1024),
+		inQueue: make(map[string]bool),
+		logger:  zapwriter.Logger("upload"),
+		config:  &Config{TableName: "test"},
+	}
+	u := NewIndex(base)
+
+	treeDate := uint16(DefaultTreeDate)
+	days := uint16(10)
+	version := uint32(time.Now().Unix())
+
+	// parse runs parseName on a record buffer of its own, reversing the name the
+	// way parseFile does.
+	parse := func(t *testing.T, name []byte, disableDailyIndex bool) (*indexBuffers, error) {
+		t.Helper()
+
+		indexBuf := getIndexBuffer()
+		t.Cleanup(func() { releaseIndexBuffer(indexBuf) })
+
+		if len(name) > len(indexBuf.reverseName) {
+			indexBuf.reverseName = make([]byte, len(name)*2)
+		}
+		reverseName := indexBuf.reverseName[:len(name)]
+		RowBinary.ReverseBytesTo(reverseName, name)
+
+		return indexBuf, u.parseName(name, reverseName, treeDate, days, version, disableDailyIndex, indexBuf)
+	}
+
+	t.Run("writes every row of a valid name", func(t *testing.T) {
+		name := "carbon.agents.metric"
+		level := pathLevel([]byte(name))
+		rpath := string(RowBinary.ReverseBytes([]byte(name)))
+
+		for _, disableDailyIndex := range []bool{false, true} {
+			indexBuf, err := parse(t, []byte(name), disableDailyIndex)
+			if err != nil {
+				t.Fatalf("disableDailyIndex=%v: parseName() got error: %v", disableDailyIndex, err)
+			}
+
+			want := []indexRecord{
+				{date: treeDate, level: uint32(level + TreeLevelOffset), name: name},
+				{date: treeDate, level: uint32(level + TreeLevelOffset - 1), name: "carbon.agents."},
+				{date: treeDate, level: uint32(level + TreeLevelOffset - 2), name: "carbon."},
+				{date: treeDate, level: uint32(level + ReverseTreeLevelOffset), name: rpath},
+			}
+			if !disableDailyIndex {
+				want = append(want,
+					indexRecord{date: days, level: uint32(level), name: name},
+					indexRecord{date: days, level: uint32(level + ReverseLevelOffset), name: rpath},
+				)
+			}
+
+			br := reader.NewReader(bytes.NewReader(indexBuf.wb.Bytes()))
+			for i := range want {
+				var got indexRecord
+				if err = got.Read(br); err != nil {
+					t.Fatalf("disableDailyIndex=%v: read [%d]: got '%v', want %+v", disableDailyIndex, i, err, want[i])
+				}
+				if errs := verifyIndexRecord(&want[i], &got, version, version); len(errs) > 0 {
+					t.Errorf("disableDailyIndex=%v: [%d] %+v\n%s", disableDailyIndex, i, got, strings.Join(errs, "\n"))
+				}
+			}
+
+			var extra indexRecord
+			if err = extra.Read(br); err != io.EOF {
+				t.Errorf("disableDailyIndex=%v: read at end: got '%v', want '%v'", disableDailyIndex, err, io.EOF)
+			}
+		}
+	})
+
+	t.Run("dotless 600000 bytes overflow", func(t *testing.T) {
+		name := bytes.Repeat([]byte{'a'}, 600000)
+
+		// four copies alone need 2400052 bytes, two still 1200026
+		for _, disableDailyIndex := range []bool{false, true} {
+			indexBuf, err := parse(t, name, disableDailyIndex)
+			assert.Equal(t, errBufOverflow, err)
+			assert.Equal(t, 0, indexBuf.wb.Used)
+		}
+	})
+
+	t.Run("name in the four copy window overflows", func(t *testing.T) {
+		// two copies of a 131100 byte name fit the buffer, four need 524452
+		name := bytes.Repeat([]byte{'a'}, 131100)
+
+		if _, err := parse(t, name, false); err != errBufOverflow {
+			t.Fatalf("parseName() got '%v', want '%v' for a name whose four copies exceed the buffer", err, errBufOverflow)
+		}
+
+		// with the daily index disabled only two copies are written, so the same
+		// name still fits and must be written in full
+		indexBuf, err := parse(t, name, true)
+		if err != nil {
+			t.Fatalf("parseName() with the daily index disabled got error: %v", err)
+		}
+		if want := 2 * (10 + 3 + len(name)); indexBuf.wb.Used != want {
+			t.Errorf("parseName() wrote %d bytes, want %d", indexBuf.wb.Used, want)
+		}
+		if !bytes.Contains(indexBuf.wb.Bytes(), name) {
+			t.Errorf("parseName() did not write the name into the record")
+		}
+	})
+
+	t.Run("many ancestor rows overflow", func(t *testing.T) {
+		var sb strings.Builder
+		for i := 0; i < 20000; i++ {
+			if i > 0 {
+				sb.WriteByte('.')
+			}
+			sb.WriteString("aaaa")
+		}
+		name := []byte(sb.String())
+
+		// one row per ancestor level cannot fit the buffer
+		for _, disableDailyIndex := range []bool{false, true} {
+			indexBuf, err := parse(t, name, disableDailyIndex)
+			assert.Equal(t, errBufOverflow, err)
+			assert.Equal(t, 0, indexBuf.wb.Used)
+		}
+	})
+
+	t.Run("threshold is byte exact", func(t *testing.T) {
+		// a dotless name has no ancestor rows, so with the daily index the buffer
+		// holds exactly four rows of 10+uvarintLen+len bytes. The guard has to
+		// count the 3 byte varint too: 131060..131061 byte names pass a guard
+		// without it and panic in the fourth WriteBytes.
+		for _, tc := range []struct {
+			name string
+			n    int
+			fits bool
+		}{
+			{"131055 accepted", 131055, true},           // 4*(10+3+131055) = 524272
+			{"131059 exact fit refused", 131059, false}, // 4*131072 = 524288
+			{"131061 refused", 131061, false},           // 4*131074 = 524296
+		} {
+			name := bytes.Repeat([]byte{'a'}, tc.n)
+			indexBuf, err := parse(t, name, false)
+			if tc.fits {
+				if err != nil {
+					t.Fatalf("%s: parseName() got error: %v", tc.name, err)
+				}
+				if want := 4 * (10 + 3 + tc.n); indexBuf.wb.Used != want {
+					t.Errorf("%s: parseName() wrote %d bytes, want %d", tc.name, indexBuf.wb.Used, want)
+				}
+				continue
+			}
+			if err != errBufOverflow {
+				t.Fatalf("%s: parseName() got %v, want %v", tc.name, err, errBufOverflow)
+			}
+			assert.Equal(t, 0, indexBuf.wb.Used)
+		}
+	})
+
+	t.Run("budget ignores the previous record", func(t *testing.T) {
+		// the guard has to measure a fresh buffer: a record that fits must not be
+		// rejected because an earlier record left the buffer nearly full
+		indexBuf := getIndexBuffer()
+		defer releaseIndexBuffer(indexBuf)
+
+		// two copies of a 200000 byte name leave Used at 400026
+		first := bytes.Repeat([]byte{'a'}, 200000)
+		if len(first) > len(indexBuf.reverseName) {
+			indexBuf.reverseName = make([]byte, len(first)*2)
+		}
+		reverseName := indexBuf.reverseName[:len(first)]
+		RowBinary.ReverseBytesTo(reverseName, first)
+		if err := u.parseName(first, reverseName, treeDate, days, version, true, indexBuf); err != nil {
+			t.Fatalf("parseName(first) got error: %v", err)
+		}
+		if indexBuf.wb.Used == 0 {
+			t.Fatalf("parseName(first) wrote nothing")
+		}
+
+		// four copies of a 62000 byte name need 248052 bytes and must fit
+		second := bytes.Repeat([]byte{'b'}, 62000)
+		if len(second) > len(indexBuf.reverseName) {
+			indexBuf.reverseName = make([]byte, len(second)*2)
+		}
+		reverseName = indexBuf.reverseName[:len(second)]
+		RowBinary.ReverseBytesTo(reverseName, second)
+		if err := u.parseName(second, reverseName, treeDate, days, version, false, indexBuf); err != nil {
+			t.Fatalf("parseName(second) got error: %v", err)
+		}
+		if want := 4 * (10 + 3 + len(second)); indexBuf.wb.Used != want {
+			t.Errorf("parseName(second) wrote %d bytes, want %d", indexBuf.wb.Used, want)
+		}
+	})
+}

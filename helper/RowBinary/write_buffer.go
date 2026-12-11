@@ -175,6 +175,17 @@ func (wb *WriteBuffer) WriteGraphitePoint(name []byte, value float64, timestamp 
 	wb.WriteUint32(version)
 }
 
+// WriteGraphitePointChecked writes the same record as WriteGraphitePoint, but
+// reports false and leaves the buffer untouched when the record does not fit in
+// the free space. Use it where the record size is not bounded by the caller.
+func (wb *WriteBuffer) WriteGraphitePointChecked(name []byte, value float64, timestamp uint32, version uint32) bool {
+	if !wb.CanWriteGraphitePoint(len(name)) {
+		return false
+	}
+	wb.WriteGraphitePoint(name, value, timestamp, version)
+	return true
+}
+
 func (wb *WriteBuffer) WriteGraphitePointTagged(labels []string, value float64, timestamp uint32, version uint32) {
 	wb.WriteTagged(labels)
 	wb.WriteFloat64(value)

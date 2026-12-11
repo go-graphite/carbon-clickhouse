@@ -3,6 +3,7 @@ package uploader
 import (
 	"bytes"
 	"io"
+	"math/bits"
 	"sync"
 	"time"
 
@@ -24,6 +25,15 @@ const ReverseTreeLevelOffset = 30000
 
 const DefaultTreeDate = 42 // 1970-02-12
 
+// indexRowSize is the size of an index row without its varint-prefixed name:
+// treeDate (uint16), level (uint32) and version (uint32).
+const indexRowSize = RowBinary.SIZE_INT16 + RowBinary.SIZE_INT32 + RowBinary.SIZE_INT32
+
+// uvarintLen returns the number of bytes binary.PutUvarint uses for v.
+func uvarintLen(v uint64) int {
+	return (bits.Len64(v|1) + 6) / 7
+}
+
 func NewIndex(base *Base) *Index {
 	u := &Index{}
 	u.cached = newCached(base)
@@ -35,16 +45,27 @@ func (u *Index) parseName(name, reverseName []byte, treeDate, days uint16, versi
 	var index, l int
 	var p []byte
 
-	sizeIndex := 2 * (RowBinary.SIZE_INT16 /* days */ +
-		RowBinary.SIZE_INT32 + len(name) +
-		RowBinary.SIZE_INT32) //  version
+	level := pathLevel(name)
 
-	if sizeIndex >= indexBuf.wb.FreeSize() {
+	// The rows written below are the full name once for the tree and once
+	// reversed for the reverse tree, twice more (direct and reversed) unless the
+	// daily index is disabled, and one per ancestor level, each row being the
+	// date, the level, a varint-prefixed name and the version. The buffer writes
+	// do no bounds checking of their own, so this guard has to bound every byte
+	// written: one row short, WriteBytes truncates at the end of the buffer and
+	// the trailing WriteUint32 panics on the empty remainder.
+	copies := 2 // tree, reverse tree
+	if !disableDailyIndex {
+		copies = 4 // plus the daily direct and reverse rows
+	}
+	rowSize := indexRowSize + uvarintLen(uint64(len(name))) + len(name)
+
+	// the row count times the longest name can pass a 32-bit int, compare in uint64.
+	// Reset first: the budget must not depend on the previous record's leftovers.
+	indexBuf.wb.Reset()
+	if uint64(copies+level-1)*uint64(rowSize) >= uint64(indexBuf.wb.FreeSize()) {
 		return errBufOverflow
 	}
-	indexBuf.wb.Reset()
-
-	level := pathLevel(name)
 
 	// Tree
 	indexBuf.wb.WriteUint16(treeDate)
@@ -59,14 +80,6 @@ func (u *Index) parseName(name, reverseName []byte, treeDate, days uint16, versi
 		segment := p[:index+1]
 		if indexBuf.newUniq[unsafeString(segment)] {
 			break
-		}
-
-		sizeIndex += RowBinary.SIZE_INT16 /* days */ +
-			RowBinary.SIZE_INT32 + len(segment) +
-			RowBinary.SIZE_INT32 //  version
-
-		if sizeIndex >= indexBuf.wb.FreeSize() {
-			return errBufOverflow
 		}
 
 		indexBuf.newUniq[string(p[:index+1])] = true
