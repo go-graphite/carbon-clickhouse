@@ -17,10 +17,45 @@ import (
 	"go.uber.org/zap"
 )
 
+// DefaultMaxConcurrentStreams is the number of HTTP/2 streams a single gRPC
+// connection may have in flight when max-concurrent-streams is not configured.
+// Every in-flight Store call pins a WriteBuffer until the writer takes it, so
+// this bounds the buffers one connection can retain. The bound is per
+// connection: a peer that opens several connections multiplies it, and the
+// decoded request payload itself (up to grpc-go's 4 MiB receive limit) is also
+// held while a call is in flight: at the default that is
+// 256 x (4 MiB + 512 KiB) ~= 1.15 GiB per connection.
+const DefaultMaxConcurrentStreams uint32 = 256
+
 // GRPC receive metrics from GRPC connections
 type GRPC struct {
 	Base
-	listener *net.TCPListener
+	listener             *net.TCPListener
+	maxConcurrentStreams uint32
+}
+
+// Init applies the generic receiver options to the embedded Base, then the
+// gRPC-specific ones to the receiver itself. Options that are meaningless for
+// the other receivers type-switch on *GRPC, which Base alone does not satisfy.
+func (g *GRPC) Init(logger *zap.Logger, config tags.TagConfig, opts ...Option) {
+	g.Base.Init(logger, config, opts...)
+
+	for _, optApply := range opts {
+		if err := optApply(g); err != nil {
+			logger.Error("receiver option", zap.Error(err))
+		}
+	}
+}
+
+// MaxConcurrentStreams creates option for New constructor. It bounds the
+// concurrent streams, and so the in-flight write buffers, of every gRPC peer.
+func MaxConcurrentStreams(n uint32) Option {
+	return func(r interface{}) error {
+		if t, ok := r.(*GRPC); ok {
+			t.maxConcurrentStreams = n
+		}
+		return nil
+	}
 }
 
 // Addr returns binded socket address. For bind port 0 in tests
@@ -44,7 +79,13 @@ func (g *GRPC) Listen(addr *net.TCPAddr) error {
 			return err
 		}
 
-		s := grpc.NewServer()
+		maxStreams := g.maxConcurrentStreams
+		if maxStreams == 0 {
+			maxStreams = DefaultMaxConcurrentStreams
+		}
+
+		g.logger.Info("grpc max concurrent streams", zap.Uint32("max", maxStreams))
+		s := grpc.NewServer(grpc.MaxConcurrentStreams(maxStreams))
 		pb.RegisterCarbonServer(s, g)
 		// Register reflection service on gRPC server.
 		reflection.Register(s)
@@ -126,7 +167,12 @@ func (g *GRPC) doStore(requestCtx context.Context, in *pb.Payload, confirmRequir
 		receverCtx = c
 	})
 
-	wb := RowBinary.GetWriterBufferWithConfirm(wg, errorChan)
+	// The write buffer is checked out lazily, on the first point that survives
+	// the drop rules, and is always written to immediately after the checkout.
+	// A payload whose points are all dropped therefore pins no buffer at all,
+	// and a StoreSync request takes no confirm count it would have to release.
+	var wb *RowBinary.WriteBuffer
+
 	for i := 0; i < len(in.Metrics); i++ {
 		m := in.Metrics[i]
 
@@ -135,14 +181,16 @@ func (g *GRPC) doStore(requestCtx context.Context, in *pb.Payload, confirmRequir
 				continue
 			}
 
-			if !wb.CanWriteGraphitePoint(len(m.Metric)) {
-				select {
-				case g.writeChan <- wb:
-					// pass
-				case <-receverCtx.Done():
-					return errors.New("receiver stopped")
-				case <-requestCtx.Done():
-					return errors.New("request canceled")
+			if wb == nil || !wb.CanWriteGraphitePoint(len(m.Metric)) {
+				if wb != nil {
+					select {
+					case g.writeChan <- wb:
+						// pass
+					case <-receverCtx.Done():
+						return errors.New("receiver stopped")
+					case <-requestCtx.Done():
+						return errors.New("request canceled")
+					}
 				}
 
 				wb = RowBinary.GetWriterBufferWithConfirm(wg, errorChan)
@@ -157,17 +205,19 @@ func (g *GRPC) doStore(requestCtx context.Context, in *pb.Payload, confirmRequir
 		}
 	}
 
-	if wb.Empty() {
-		wb.Release()
-	} else {
-		select {
-		case g.writeChan <- wb:
-			// pass
-		case <-receverCtx.Done():
-			return errors.New("receiver stopped")
-		case <-requestCtx.Done():
-			return errors.New("request canceled")
-		}
+	if wb == nil {
+		// Every point was dropped: no buffer was checked out, so there is
+		// nothing to queue on writeChan and nothing to confirm.
+		return nil
+	}
+
+	select {
+	case g.writeChan <- wb:
+		// pass
+	case <-receverCtx.Done():
+		return errors.New("receiver stopped")
+	case <-requestCtx.Done():
+		return errors.New("request canceled")
 	}
 
 	if confirmRequired {

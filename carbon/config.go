@@ -65,6 +65,10 @@ type grpcConfig struct {
 	DropFuture     *config.Duration `toml:"drop-future"`
 	DropPast       *config.Duration `toml:"drop-past"`
 	DropLongerThan uint16           `toml:"drop-longer-than"`
+	// MaxConcurrentStreams caps concurrent HTTP/2 streams per gRPC
+	// connection. 0 or unset means the built-in default (256), not
+	// "unlimited".
+	MaxConcurrentStreams uint32 `toml:"max-concurrent-streams"`
 }
 
 type promConfig struct {
@@ -163,11 +167,12 @@ func NewConfig() *Config {
 			DropLongerThan: 0,
 		},
 		Grpc: grpcConfig{
-			Listen:         ":2005",
-			Enabled:        false,
-			DropFuture:     &config.Duration{},
-			DropPast:       &config.Duration{},
-			DropLongerThan: 0,
+			Listen:               ":2005",
+			Enabled:              false,
+			DropFuture:           &config.Duration{},
+			DropPast:             &config.Duration{},
+			DropLongerThan:       0,
+			MaxConcurrentStreams: 256,
 		},
 		Prometheus: promConfig{
 			Listen:         ":2006",

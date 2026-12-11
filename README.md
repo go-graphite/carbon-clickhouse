@@ -230,6 +230,13 @@ enabled = false
 drop-future = "0s"
 drop-past = "0s"
 drop-longer-than = 0
+# maximum number of concurrent HTTP/2 streams per gRPC connection, so the
+# most in-flight requests - and half-megabyte write buffers plus each
+# request's payload (up to grpc-go's 4 MiB receive limit) - one connection
+# can pin. The bound is per connection; a peer opening several connections
+# multiplies it (at the default: 256 x (4 MiB + 512 KiB) ~ 1.15 GiB per
+# connection). 0 or unset uses the built-in default of 256
+max-concurrent-streams = 256
 
 [prometheus]
 listen = ":2006"
