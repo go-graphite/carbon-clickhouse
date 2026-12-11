@@ -111,8 +111,15 @@ func (r *Reader) readRecord() ([]byte, error) {
 		return nil, err
 	}
 
-	// TODO: check namelen
 	r.size = binary.PutUvarint(r.line[:], namelen)
+
+	// A record is the name plus 18 fixed bytes (value{8}, timestamp{4},
+	// days{2}, version{4}), so a name longer than the free space in line
+	// cannot be read. namelen is untrusted, and slicing line with it below
+	// panics; the bound is checked before the int conversion as well.
+	if namelen > uint64(len(r.line)-r.size-18) {
+		return nil, errors.New("name too long")
+	}
 
 	n, err := io.ReadFull(r.reader, r.line[r.size:r.size+int(namelen)])
 	if err != nil {
