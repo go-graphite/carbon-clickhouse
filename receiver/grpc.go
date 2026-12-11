@@ -158,6 +158,13 @@ func (g *GRPC) doStore(requestCtx context.Context, in *pb.Payload, confirmRequir
 	}
 
 	if wb.Empty() {
+		// Every point was dropped, so this buffer is never queued on writeChan
+		// and the writer cannot confirm it. Release its confirm count here,
+		// before Release() returns it to the pool: a concurrent Get/Reset can
+		// nil the WaitGroup the moment the buffer is back in the pool.
+		if wb.ConfirmRequired() {
+			wb.Confirm()
+		}
 		wb.Release()
 	} else {
 		select {
