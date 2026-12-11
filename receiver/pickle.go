@@ -14,6 +14,10 @@ import (
 	"golang.org/x/net/context"
 )
 
+// maxPickleMessageSize bounds one pickle frame. Keep in sync with og-rek's
+// MaxBinStringLen (vendor/github.com/lomik/og-rek), which rejects inner
+// strings above it: raising this without raising that starts failing
+// legitimate BINSTRINGs between the two values.
 const maxPickleMessageSize = 67108864
 
 // Pickle receive metrics from TCP connections
