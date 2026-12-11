@@ -161,12 +161,24 @@ func (r *Reader) ReadDate() (time.Time, error) {
 	}
 }
 
+// maxStringListLen bounds the element count ReadStringList accepts. The count
+// comes from the stream, so it can be any uvarint up to 2^64-1, and
+// make([]string, n) either panics or exhausts memory for one. Real callers pass
+// a handful of tags, so the limit is generous in elements (1 MiB of slice
+// headers alone) and is checked on u before the int conversion.
+const maxStringListLen = 65536
+
+var ErrTooManyStrings = errors.New("too many strings")
+
 func (r *Reader) ReadStringList() ([]string, error) {
 	if u, err := r.ReadUvarint(); err != nil {
 		return nil, err
 	} else {
 		if u == 0 {
 			return []string{}, nil
+		}
+		if u > maxStringListLen {
+			return nil, ErrTooManyStrings
 		}
 		n := int(u)
 		sList := make([]string, n)
