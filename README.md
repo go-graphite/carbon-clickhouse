@@ -215,6 +215,11 @@ enabled = true
 drop-future = "0s"
 drop-past = "0s"
 drop-longer-than = 0
+# maximum number of simultaneously served connections. Each accepted
+# connection holds a handler goroutine and a 256 KiB parse buffer, so this
+# bounds the memory an idle peer can pin. Excess connections are closed
+# immediately and counted in the receiver's "rejected" stat. 0 disables the cap
+max-connections = 1024
 
 [pickle]
 listen = ":2004"
@@ -222,6 +227,9 @@ enabled = true
 drop-future = "0s"
 drop-past = "0s"
 drop-longer-than = 0
+# maximum number of simultaneously served connections; see [tcp] above.
+# 0 disables the cap
+max-connections = 1024
 
 # https://github.com/lomik/carbon-clickhouse/blob/master/grpc/carbon.proto
 [grpc]

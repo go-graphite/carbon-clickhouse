@@ -29,6 +29,7 @@ type Base struct {
 		pastDropped           uint64 // atomic
 		tooLongDropped        uint64 // atomic
 		blacklistRegexDropped uint64 // atomic
+		rejected              uint64 // atomic, counter: connections refused at the cap
 	}
 	droppedList        [droppedListSize]string
 	droppedListNext    int
@@ -38,6 +39,8 @@ type Base struct {
 	dropPastSeconds    uint32
 	dropTooLongLimit   uint16
 	readTimeoutSeconds uint32
+	maxConnections     int           // 0 means no accepted-connection cap
+	connSem            chan struct{} // one slot per served TCP connection, nil when uncapped
 	blacklistRegex     *regexp.Regexp
 	writeChan          chan *RowBinary.WriteBuffer
 	logger             *zap.Logger
@@ -64,7 +67,15 @@ func (base *Base) Init(logger *zap.Logger, config tags.TagConfig, opts ...Option
 	base.Tags = config
 
 	for _, optApply := range opts {
-		optApply(base)
+		if err := optApply(base); err != nil {
+			logger.Error("receiver option", zap.Error(err))
+		}
+	}
+
+	// The accepted-connection slots are created once the options have set the
+	// limit; a nil semaphore means uncapped.
+	if base.maxConnections > 0 {
+		base.connSem = make(chan struct{}, base.maxConnections)
 	}
 }
 
@@ -156,6 +167,8 @@ func (base *Base) SendStat(send func(metric string, value float64), fields ...st
 			sendUint64Counter(send, f, &base.stat.tooLongDropped)
 		case "blacklistRegexDropped":
 			sendUint64Counter(send, f, &base.stat.blacklistRegexDropped)
+		case "rejected":
+			sendUint64Counter(send, f, &base.stat.rejected)
 		case "errors":
 			sendUint64Counter(send, f, &base.stat.errors)
 		case "active":
