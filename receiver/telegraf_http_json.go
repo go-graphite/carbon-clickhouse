@@ -3,6 +3,7 @@ package receiver
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io/ioutil"
 	"math"
 	"net"
@@ -14,8 +15,41 @@ import (
 	json "github.com/json-iterator/go"
 	"github.com/lomik/carbon-clickhouse/helper/RowBinary"
 	"github.com/lomik/carbon-clickhouse/helper/escape"
+	"github.com/msaf1980/go-stringutils"
 	"go.uber.org/zap"
 )
+
+const (
+	// maxTelegrafBodyBytes caps the request body read by ServeHTTP; larger
+	// bodies answer 413 before anything is decoded.
+	maxTelegrafBodyBytes = 64 << 20
+	// maxTelegrafName mirrors the gRPC receiver's name cap
+	// (receiver/grpc.go:110).
+	maxTelegrafName = 16384
+	// maxTelegrafMetrics caps the metric count of one request. It sits well
+	// above telegraf's default metric_batch_size of 1000.
+	maxTelegrafMetrics = 10000
+	// maxTelegrafTags caps the tag count of one metric.
+	maxTelegrafTags = 1000
+	// maxTelegrafFields caps the field count of one metric.
+	maxTelegrafFields = 10000
+	// maxTelegrafSerializedBytes bounds the total number of assembled name
+	// bytes one request may produce, so per-request work stays proportional
+	// to this budget instead of to fields x escaped tags. 64 MiB (the body cap) leaves room
+	// for a realistic 1000-metric batch with verbose container tags while
+	// still bounding hostile tag-amplification. (An 8 MiB budget was tried
+	// and rejected a realistic 1000-metric batch mid-way.)
+	maxTelegrafSerializedBytes = 64 << 20
+)
+
+// errTelegrafMalformed is returned by process when a request violates the
+// per-metric structural caps (name length, tag or field count); ServeHTTP
+// answers it with 400.
+var errTelegrafMalformed = errors.New("telegraf payload violates the receiver's structural bounds (metric name, tags or fields)")
+
+// errTelegrafPayloadTooLarge is returned by process when a request cannot be
+// assembled within the per-request budget; ServeHTTP answers it with 413.
+var errTelegrafPayloadTooLarge = errors.New("telegraf payload exceeds the receiver's assembly budget")
 
 type TelegrafHttpMetric struct {
 	Name      string                 `json:"name"`
@@ -80,13 +114,32 @@ func (rcv *TelegrafHttpJson) process(ctx context.Context, body []byte) (err erro
 		return
 	}
 
+	if len(data.Metrics) > maxTelegrafMetrics {
+		atomic.AddUint64(&rcv.stat.tooLongDropped, 1)
+		return errTelegrafMalformed
+	}
+
 	writer := RowBinary.NewWriter(ctx, rcv.writeChan)
 
-	var pathBuf bytes.Buffer
+	var prefix, sb stringutils.Builder
+	serialized := 0
 
 metricsLoop:
 	for i := 0; i < len(data.Metrics); i++ {
 		m := data.Metrics[i]
+
+		if len(m.Name) > maxTelegrafName || len(m.Tags) > maxTelegrafTags || len(m.Fields) > maxTelegrafFields {
+			atomic.AddUint64(&rcv.stat.tooLongDropped, 1)
+			err = errTelegrafMalformed
+			break metricsLoop
+		}
+
+		// Escape the metric name and the tag string once per metric: the field
+		// loop below only copies them, so its cost is per field instead of per
+		// field times the size of the tags.
+		prefix.Reset()
+		escape.PathTo(m.Name, &prefix)
+		metricName := prefix.String()
 
 		tags := TelegrafEncodeTags(m.Tags)
 
@@ -103,22 +156,45 @@ metricsLoop:
 					v = 0
 				}
 			}
-			pathBuf.Reset()
-			pathBuf.WriteString(escape.Path(m.Name))
 
 			if math.IsNaN(v) {
 				continue
 			}
 
+			sb.Reset()
+			sb.WriteString(metricName)
+
 			if f != "value" {
-				pathBuf.WriteString(rcv.concatCharacter)
-				pathBuf.WriteString(escape.Path(f))
+				// Escaping never shortens a key, so a raw key above the
+				// writer's per-point bound can only produce a doomed point:
+				// reject it before escape.PathTo allocates up to 3x its size.
+				if len(f) > RowBinary.WriteBufferSize-50 {
+					atomic.AddUint64(&rcv.stat.tooLongDropped, 1)
+					err = errTelegrafPayloadTooLarge
+					break metricsLoop
+				}
+				sb.WriteString(rcv.concatCharacter)
+				escape.PathTo(f, &sb)
 			}
 
-			pathBuf.WriteByte('?')
-			pathBuf.WriteString(tags)
+			// Charge the assembled length before the tag copy and the name
+			// allocation are paid. A name longer than the RowBinary write
+			// buffer would be dropped by the writer anyway
+			// (helper/RowBinary/writer.go:79), and the request budget keeps the
+			// total assembly cost proportional to the budget rather than to
+			// fields x escaped tags.
+			cost := sb.Len() + 1 + len(tags)
+			serialized += cost
+			if cost > RowBinary.WriteBufferSize-50 || serialized > maxTelegrafSerializedBytes {
+				atomic.AddUint64(&rcv.stat.tooLongDropped, 1)
+				err = errTelegrafPayloadTooLarge
+				break metricsLoop
+			}
 
-			name := pathBuf.String()
+			sb.WriteByte('?')
+			sb.WriteString(tags)
+
+			name := sb.String()
 			if rcv.isDropString(name, writer.Now(), uint32(m.Timestamp), v) {
 				continue metricsLoop
 			}
@@ -139,12 +215,25 @@ metricsLoop:
 }
 
 func (rcv *TelegrafHttpJson) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	body, err := ioutil.ReadAll(r.Body)
+	body, err := ioutil.ReadAll(http.MaxBytesReader(w, r.Body, maxTelegrafBodyBytes))
 	if err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			http.Error(w, err.Error(), http.StatusRequestEntityTooLarge)
+			return
+		}
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
 	if err = rcv.process(r.Context(), body); err != nil {
+		if errors.Is(err, errTelegrafMalformed) {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if errors.Is(err, errTelegrafPayloadTooLarge) {
+			http.Error(w, err.Error(), http.StatusRequestEntityTooLarge)
+			return
+		}
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 	}
 }
