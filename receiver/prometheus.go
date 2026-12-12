@@ -56,7 +56,7 @@ TimeSeriesLoop:
 			break TimeSeriesLoop
 		}
 
-		if metric, samplesOffset, err = metricBuffer.timeSeries(ts); err != nil {
+		if metric, samplesOffset, err = metricBuffer.timeSeries(ctx, ts); err != nil {
 			break TimeSeriesLoop
 		}
 
