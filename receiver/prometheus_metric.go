@@ -2,8 +2,10 @@ package receiver
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"net/url"
+	"sort"
 
 	"github.com/lomik/carbon-clickhouse/helper/pb"
 )
@@ -70,8 +72,15 @@ func (mb *prometheusMetricBuffer) urlQueryEscape(b []byte) string {
 	return v
 }
 
+// labelContextCheckInterval is how many labels are parsed between two checks of
+// the request context: often enough that a client which disconnected stops
+// consuming a core early, rare enough that ctx.Err() stays off the per-label
+// path. The label count of one TimeSeries is chosen by the client, so the walk
+// needs a cancellation point of its own. Must stay a power of two.
+const labelContextCheckInterval = 1 << 10
+
 // timeSeries returns (["metric_name", "key1", "value1", "key2", "value2", ...], firstSamplesOffset, error)
-func (mb *prometheusMetricBuffer) timeSeries(tsBody []byte) ([]string, int, error) {
+func (mb *prometheusMetricBuffer) timeSeries(ctx context.Context, tsBody []byte) ([]string, int, error) {
 	ts := tsBody
 	labelIndex := 0
 	var label []byte
@@ -82,6 +91,11 @@ func (mb *prometheusMetricBuffer) timeSeries(tsBody []byte) ([]string, int, erro
 	for len(ts) > 0 {
 		switch ts[0] {
 		case 0x0a: // repeated Label labels = 1;
+			if labelIndex&(labelContextCheckInterval-1) == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, 0, err
+				}
+			}
 			if len(mb.labels) < labelIndex+1 {
 				mb.labels = append(mb.labels, prometheusLabel{})
 			}
@@ -148,8 +162,6 @@ func (mb *prometheusMetricBuffer) timeSeries(tsBody []byte) ([]string, int, erro
 
 	mb.metricUsed = 1
 
-	// sort.Slice(labels, func(i, j int) bool { return bytes.Compare(labels[i].name, labels[j].name) < 0 })
-	// alloc free sort
 	// check for sort
 
 	sortRequired := false
@@ -161,13 +173,13 @@ func (mb *prometheusMetricBuffer) timeSeries(tsBody []byte) ([]string, int, erro
 	}
 
 	if sortRequired {
-		for i := 1; i < labelIndex-1; i++ {
-			for j := i + 1; j < labelIndex; j++ {
-				if bytes.Compare(mb.labels[i].name, mb.labels[j].name) > 0 {
-					mb.labels[i], mb.labels[j] = mb.labels[j], mb.labels[i]
-				}
-			}
-		}
+		// sort.Slice keeps this O(n log n) in a label count the client chooses;
+		// the previous nested selection sort was O(n^2) there. __name__ stays at
+		// index 0, so only the rest is ordered.
+		labels := mb.labels[1:labelIndex]
+		sort.Slice(labels, func(i, j int) bool {
+			return bytes.Compare(labels[i].name, labels[j].name) < 0
+		})
 	}
 
 	if labelIndex*2 > len(mb.metric) {
