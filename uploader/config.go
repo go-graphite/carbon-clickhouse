@@ -57,20 +57,25 @@ func (cfg *Config) Parse() error {
 		Timeout: cfg.Timeout.Value(),
 	}
 	if cfg.TLS != nil {
+		p, err := url.Parse(cfg.URL)
+		if err != nil {
+			cfg.client = nil
+			return fmt.Errorf("uploader url %q: %w", cfg.URL, err)
+		}
+		// TLS options cannot have any effect on a plaintext connection, so a
+		// tls block under a non-https url is a configuration error instead of
+		// a warning (the warning went through a logger that is not wired up
+		// yet while the config is parsed, so it was never seen)
+		if p.Scheme != "https" {
+			cfg.client = nil
+			return fmt.Errorf("uploader [tls] section requires an https url, %q scheme is unsupported (url %q)", p.Scheme, cfg.URL)
+		}
 		tlsConfig, warns, err := config.ParseClientTLSConfig(cfg.TLS)
 		if err != nil {
 			return err
 		}
-		p, err := url.Parse(cfg.URL)
-		if err != nil {
-			return err
-		}
-		if p.Scheme == "https" {
-			cfg.client.Transport = &http.Transport{
-				TLSClientConfig: tlsConfig,
-			}
-		} else {
-			warns = append(warns, "TLS configurations is ignored because scheme is not HTTPS")
+		cfg.client.Transport = &http.Transport{
+			TLSClientConfig: tlsConfig,
 		}
 		if len(warns) > 0 {
 			logger := zapwriter.Logger("config")
