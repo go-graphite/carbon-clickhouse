@@ -1,10 +1,12 @@
 package receiver
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
@@ -321,14 +323,14 @@ func TestHTTPInflightCap(t *testing.T) {
 		// maxSnappyDecodedSize, so the declaration just under the bound is
 		// still accepted (given a body large enough for the expansion bound)
 		// and everything above it is refused.
-		bound := maxSnappyDecodedSize - maxSnappyDecodedOverhead
-		bigBody := maxSnappyDecodedSize / maxSnappyExpansion // expansion-bound-satisfying compressed size
-		for _, decodedLen := range []int{bound - 1, bound} {
+		bound := int64(maxSnappyDecodedSize - maxSnappyDecodedOverhead)
+		bigBody := int64(maxSnappyDecodedSize / maxSnappyExpansion) // expansion-bound-satisfying compressed size
+		for _, decodedLen := range []int64{bound - 1, bound} {
 			if !snappyDecodedLenAllowed(decodedLen, bigBody) {
 				t.Fatalf("decodedLen %d: refused, want accepted", decodedLen)
 			}
 		}
-		for _, decodedLen := range []int{bound + 1, maxSnappyDecodedSize} {
+		for _, decodedLen := range []int64{bound + 1, maxSnappyDecodedSize} {
 			if snappyDecodedLenAllowed(decodedLen, bigBody) {
 				t.Fatalf("decodedLen %d: accepted, want refused", decodedLen)
 			}
@@ -337,8 +339,8 @@ func TestHTTPInflightCap(t *testing.T) {
 		// The expansion bound: a small body cannot declare a huge decoded
 		// size even when the declaration is below the absolute cap — the
 		// allocation must stay proportional to the bytes actually sent.
-		smallBomb := 5
-		hugeDecl := maxSnappyDecodedSize - maxSnappyDecodedOverhead - 1
+		smallBomb := int64(5)
+		hugeDecl := int64(maxSnappyDecodedSize - maxSnappyDecodedOverhead - 1)
 		if snappyDecodedLenAllowed(hugeDecl, smallBomb) {
 			t.Fatalf("decodedLen %d from a %d-byte body: accepted, want refused by the expansion bound", hugeDecl, smallBomb)
 		}
@@ -390,4 +392,74 @@ func TestHTTPInflightCap(t *testing.T) {
 		}
 		expectNoSpoolData(t, writeChan)
 	})
+}
+
+// TestSnappyDecodedLenNoOverflow pins the expansion arithmetic against int32
+// wrap-around: with a compressed body near maxHTTPBodySize, the bound
+// 32*compressedLen+overhead exceeds MaxInt32 and wrapped to a negative number
+// on 32-bit builds, refusing a legitimate payload with 413. The helper takes
+// int64, so the inputs are exercised the same way on every platform.
+func TestSnappyDecodedLenNoOverflow(t *testing.T) {
+	compressedLen, decodedLen := int64(67108857), int64(67108848)
+	wrapped := int32(compressedLen) * maxSnappyExpansion
+	wrapped += maxSnappyDecodedOverhead
+	if wrapped >= 0 {
+		t.Fatalf("test inputs no longer overflow int32 (%d)", wrapped)
+	}
+	if !snappyDecodedLenAllowed(decodedLen, compressedLen) {
+		t.Fatalf("decodedLen %d from a %d-byte body: refused, want accepted", decodedLen, compressedLen)
+	}
+	if !snappyDecodedLenAllowed(maxSnappyDecodedSize-maxSnappyDecodedOverhead, maxHTTPBodySize) {
+		t.Fatal("largest allowed declaration from a maxHTTPBodySize body: refused, want accepted")
+	}
+}
+
+// TestHTTPInflightRejectClosesConnection pins that a gate rejection is not
+// held back by an unread request body: the client declares Content-Length: 1
+// and never sends the byte, yet must get the 503 at once, with
+// Connection: close so net/http does not drain the body first.
+func TestHTTPInflightRejectClosesConnection(t *testing.T) {
+	cases := []struct {
+		name  string
+		build func(chan *RowBinary.WriteBuffer, ...Option) (http.Handler, *Base)
+	}{
+		{"prometheus", func(ch chan *RowBinary.WriteBuffer, opts ...Option) (http.Handler, *Base) {
+			rcv := newPromReceiver(ch, opts...)
+			return rcv, &rcv.Base
+		}},
+		{"telegraf_http_json", func(ch chan *RowBinary.WriteBuffer, opts ...Option) (http.Handler, *Base) {
+			rcv := newTelegrafReceiver(ch, opts...)
+			return rcv, &rcv.Base
+		}},
+	}
+	for _, c := range cases {
+		c := c
+		t.Run(c.name, func(t *testing.T) {
+			handler, base := c.build(make(chan *RowBinary.WriteBuffer), MaxInflightRequests(1))
+			base.inflightSlots <- struct{}{} // gate full
+			srv := httptest.NewServer(handler)
+			t.Cleanup(srv.Close)
+
+			conn, err := net.Dial("tcp", srv.Listener.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			conn.SetDeadline(time.Now().Add(3 * time.Second))
+			if _, err := io.WriteString(conn, "POST /write HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\n\r\n"); err != nil {
+				t.Fatal(err)
+			}
+			resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+			if err != nil {
+				t.Fatalf("no 503 while the body is withheld: %v", err)
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusServiceUnavailable {
+				t.Fatalf("got %d, want 503", resp.StatusCode)
+			}
+			if !resp.Close {
+				t.Fatal("503 lacks Connection: close")
+			}
+		})
+	}
 }

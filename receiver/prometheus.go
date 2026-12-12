@@ -174,9 +174,7 @@ func (rcv *PrometheusRemoteWrite) ServeHTTP(w http.ResponseWriter, r *http.Reque
 	// pinning a write buffer and a decoded body is bounded by the gate, not by
 	// the number of open connections.
 	if !rcv.acquireInflight() {
-		atomic.AddUint64(&rcv.stat.rejected, 1)
-		w.Header().Set("Retry-After", "5")
-		http.Error(w, "carbon-clickhouse too many concurrent requests", http.StatusServiceUnavailable)
+		rcv.rejectOverloaded(w)
 		return
 	}
 	defer rcv.releaseInflight()
@@ -196,7 +194,7 @@ func (rcv *PrometheusRemoteWrite) ServeHTTP(w http.ResponseWriter, r *http.Reque
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	if !snappyDecodedLenAllowed(decodedLen, len(compressed)) {
+	if !snappyDecodedLenAllowed(int64(decodedLen), int64(len(compressed))) {
 		http.Error(w, "snappy decoded block is too large", http.StatusRequestEntityTooLarge)
 		return
 	}

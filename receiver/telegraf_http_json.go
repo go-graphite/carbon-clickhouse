@@ -142,9 +142,7 @@ func (rcv *TelegrafHttpJson) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// pinning a write buffer and a decoded JSON document is bounded by the
 	// gate, not by the number of open connections.
 	if !rcv.acquireInflight() {
-		atomic.AddUint64(&rcv.stat.rejected, 1)
-		w.Header().Set("Retry-After", "5")
-		http.Error(w, "carbon-clickhouse too many concurrent requests", http.StatusServiceUnavailable)
+		rcv.rejectOverloaded(w)
 		return
 	}
 	defer rcv.releaseInflight()

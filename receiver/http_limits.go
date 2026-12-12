@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sync/atomic"
 )
 
 const (
@@ -45,7 +46,11 @@ const (
 // maxSnappyDecodedSize, and the expansion bound keeps it proportional to the
 // bytes the sender actually provided, so a tiny body cannot reserve memory
 // near the cap.
-func snappyDecodedLenAllowed(decodedLen, compressedLen int) bool {
+//
+// The arguments are int64 so the expansion product cannot wrap on 32-bit
+// builds, where int is 32 bits and 32*compressedLen overflows for bodies above
+// 64 MiB / 32 * ... (e.g. 64 MiB compressed).
+func snappyDecodedLenAllowed(decodedLen, compressedLen int64) bool {
 	if decodedLen > maxSnappyDecodedSize-maxSnappyDecodedOverhead {
 		return false
 	}
@@ -93,6 +98,18 @@ func (base *Base) acquireInflight() bool {
 	default:
 		return false
 	}
+}
+
+// rejectOverloaded refuses a request that found the gate full. Connection:
+// close makes net/http skip draining the unread request body before it writes
+// the response: a client that declares a Content-Length and withholds the
+// bytes would otherwise hold the 503 back until the read timeout, and an
+// overloaded server gains nothing from keeping that connection alive.
+func (base *Base) rejectOverloaded(w http.ResponseWriter) {
+	atomic.AddUint64(&base.stat.rejected, 1)
+	w.Header().Set("Retry-After", "5")
+	w.Header().Set("Connection", "close")
+	http.Error(w, "carbon-clickhouse too many concurrent requests", http.StatusServiceUnavailable)
 }
 
 // releaseInflight gives the slot back once the request is done with its
