@@ -219,3 +219,21 @@ func (c *cadenceContext) Err() error {
 	return context.Canceled
 }
 func (c *cadenceContext) Value(key any) any { return c.parent.Value(key) }
+
+// TestPromLabelWalkCancelledEmptyLabels pins that the check cadence counts every
+// Label message seen, not only the accepted ones: a valid __name__ followed by
+// many empty Label messages leaves the accepted count at 1, and the walk must
+// still observe a cancellation after the first check.
+func TestPromLabelWalkCancelledEmptyLabels(t *testing.T) {
+	body := promLabelField(0x0a, promLabelMessage([]byte("__name__"), []byte("m")))
+	empty := promLabelField(0x0a, nil)
+	for i := 0; i < 4*labelContextCheckInterval; i++ {
+		body = append(body, empty...)
+	}
+
+	ctx := &cadenceContext{parent: context.Background()}
+	mb := newPrometheusMetricBuffer()
+	if _, _, err := mb.timeSeries(ctx, body); !errors.Is(err, context.Canceled) {
+		t.Fatalf("timeSeries with empty labels and a cancelled context: got %v, want context.Canceled", err)
+	}
+}

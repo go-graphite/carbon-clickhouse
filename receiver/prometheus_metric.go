@@ -83,6 +83,7 @@ const labelContextCheckInterval = 1 << 10
 func (mb *prometheusMetricBuffer) timeSeries(ctx context.Context, tsBody []byte) ([]string, int, error) {
 	ts := tsBody
 	labelIndex := 0
+	labelsSeen := 0 // every Label message, valid or not: drives the ctx check cadence
 	var label []byte
 	var err error
 	var samplesOffset int
@@ -91,11 +92,14 @@ func (mb *prometheusMetricBuffer) timeSeries(ctx context.Context, tsBody []byte)
 	for len(ts) > 0 {
 		switch ts[0] {
 		case 0x0a: // repeated Label labels = 1;
-			if labelIndex&(labelContextCheckInterval-1) == 0 {
+			// count messages seen, not accepted labels: empty or incomplete
+			// Label messages do not advance labelIndex but still cost parse time
+			if labelsSeen&(labelContextCheckInterval-1) == 0 {
 				if err := ctx.Err(); err != nil {
 					return nil, 0, err
 				}
 			}
+			labelsSeen++
 			if len(mb.labels) < labelIndex+1 {
 				mb.labels = append(mb.labels, prometheusLabel{})
 			}
