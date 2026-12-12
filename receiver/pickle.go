@@ -33,7 +33,7 @@ func (rcv *Pickle) Addr() net.Addr {
 
 func (rcv *Pickle) Stat(send func(metric string, value float64)) {
 	rcv.SendStat(send, "metricsReceived", "messagesReceived", "errors", "active", "futureDropped", "pastDropped",
-		"tooLongDropped", "blacklistRegexDropped")
+		"tooLongDropped", "blacklistRegexDropped", "rejected")
 }
 
 func (rcv *Pickle) HandleConnection(conn net.Conn) {
@@ -113,7 +113,28 @@ func (rcv *Pickle) Listen(addr *net.TCPAddr) error {
 					continue
 				}
 
+				// Take a connection slot before the handler is started, so
+				// the excess is refused without ever being tracked or
+				// allocating a parse Buffer. The acquire never blocks the
+				// accept loop (see tryAcquireConnSlot).
+				acquired, stopped := rcv.tryAcquireConnSlot(ctx)
+				if stopped {
+					conn.Close()
+					break
+				}
+				if !acquired {
+					atomic.AddUint64(&rcv.stat.rejected, 1)
+					conn.Close()
+					rcv.logger.Warn("connection cap reached, refusing connection",
+						zap.String("addr", conn.RemoteAddr().String()),
+						zap.Int("max-connections", rcv.maxConnections))
+					continue
+				}
+
 				rcv.Go(func(ctx context.Context) {
+					// Released here, in the handler's defer: the handler may
+					// return early on shutdown and must never leak its slot.
+					defer rcv.releaseConnSlot()
 					handler(conn)
 				})
 			}

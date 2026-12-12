@@ -81,6 +81,20 @@ func ReadTimeout(seconds uint32) Option {
 	}
 }
 
+// MaxConnections creates option for New constructor. It caps how many
+// connections a TCP listener serves at the same time; 0 means no cap.
+func MaxConnections(limit int) Option {
+	return func(r interface{}) error {
+		if limit < 0 {
+			return fmt.Errorf("invalid max-connections: %d (must be >= 0, 0 disables the cap)", limit)
+		}
+		if t, ok := r.(*Base); ok {
+			t.maxConnections = limit
+		}
+		return nil
+	}
+}
+
 // ConcatChar creates option for New constructor
 func ConcatChar(concat string) Option {
 	return func(r interface{}) error {
