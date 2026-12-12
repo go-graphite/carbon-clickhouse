@@ -237,6 +237,10 @@ enabled = false
 drop-future = "0s"
 drop-past = "0s"
 drop-longer-than = 0
+# how many requests this listener serves at once, before answering 503 and
+# Retry-After; each in-flight request pins a write buffer and a decoded body
+# (0 or unset = 16)
+max-in-flight-requests = 16
 
 [telegraf_http_json]
 listen = ":2007"
@@ -246,6 +250,9 @@ drop-past = "0s"
 drop-longer-than = 0
 # the character to join telegraf metric and field (default is "_" for historical reason and Prometheus compatibility)
 concat = "."
+# how many requests this listener serves at once, before answering 503 and
+# Retry-After (0 or unset = 16)
+max-in-flight-requests = 16
 
 # Golang pprof + some extra locations
 #

@@ -29,6 +29,7 @@ type Base struct {
 		pastDropped           uint64 // atomic
 		tooLongDropped        uint64 // atomic
 		blacklistRegexDropped uint64 // atomic
+		rejected              uint64 // atomic, counter: requests refused at the in-flight gate
 	}
 	droppedList        [droppedListSize]string
 	droppedListNext    int
@@ -43,6 +44,9 @@ type Base struct {
 	logger             *zap.Logger
 	Tags               tags.TagConfig
 	concatCharacter    string
+
+	maxInflightRequests uint32        // 0 = DefaultMaxInflightRequests
+	inflightSlots       chan struct{} // in-flight gate, sized by initInflight
 }
 
 // func NewBase(logger *zap.Logger, config tags.TagConfig) Base {
@@ -64,8 +68,12 @@ func (base *Base) Init(logger *zap.Logger, config tags.TagConfig, opts ...Option
 	base.Tags = config
 
 	for _, optApply := range opts {
-		optApply(base)
+		if err := optApply(base); err != nil {
+			logger.Error("receiver option", zap.Error(err))
+		}
 	}
+
+	base.initInflight()
 }
 
 func (base *Base) isDrop(nowTime uint32, metricTime uint32) bool {
@@ -156,6 +164,8 @@ func (base *Base) SendStat(send func(metric string, value float64), fields ...st
 			sendUint64Counter(send, f, &base.stat.tooLongDropped)
 		case "blacklistRegexDropped":
 			sendUint64Counter(send, f, &base.stat.blacklistRegexDropped)
+		case "rejected":
+			sendUint64Counter(send, f, &base.stat.rejected)
 		case "errors":
 			sendUint64Counter(send, f, &base.stat.errors)
 		case "active":
