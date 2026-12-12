@@ -59,8 +59,16 @@ ReceiveLoop:
 			if chunkSize > 0 {
 				buffer.Used = chunkSize
 				buffer.Time = uint32(time.Now().Unix())
-				rcv.parseChan <- buffer
-				buffer = GetBuffer()
+				// The parse threads return on ctx.Done, so the hand-off
+				// selects on the same context: a sender parked there at
+				// shutdown would otherwise hang Stop.
+				select {
+				case rcv.parseChan <- buffer:
+					buffer = GetBuffer()
+				case <-ctx.Done():
+					buffer.Release()
+					return
+				}
 			}
 
 		}
