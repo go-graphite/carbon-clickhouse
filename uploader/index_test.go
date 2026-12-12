@@ -850,6 +850,52 @@ func TestIndexParseNameBounds(t *testing.T) {
 		}
 	})
 
+	t.Run("short ancestors do not count as full names", func(t *testing.T) {
+		// "a." plus 120000 bytes: the ancestor row is just "a.", so the four
+		// copies (480060 bytes) and that row fit the buffer. An estimate of one
+		// full-name row per level (600075 bytes) refused such a name.
+		name := append([]byte("a."), bytes.Repeat([]byte{'b'}, 120000)...)
+
+		indexBuf, err := parse(t, name, false)
+		if err != nil {
+			t.Fatalf("parseName() got error: %v", err)
+		}
+		want := 4*(10+3+len(name)) + (10 + 1 + len("a."))
+		if indexBuf.wb.Used != want {
+			t.Errorf("parseName() wrote %d bytes, want %d", indexBuf.wb.Used, want)
+		}
+		if want >= len(indexBuf.wb.Body) {
+			t.Fatalf("test name does not fit the buffer: %d", want)
+		}
+	})
+
+	t.Run("long ancestor still overflows", func(t *testing.T) {
+		// the ancestor row is nearly the full name, so five full rows are written
+		name := append(bytes.Repeat([]byte{'b'}, 110000), ".c"...)
+		indexBuf, err := parse(t, name, false)
+		assert.Equal(t, errBufOverflow, err)
+		assert.Equal(t, 0, indexBuf.wb.Used)
+	})
+
+	t.Run("known ancestors are not counted", func(t *testing.T) {
+		// the long ancestor is already in newUniq, so only the four copies are written
+		name := append(bytes.Repeat([]byte{'b'}, 110000), ".c"...)
+		indexBuf := getIndexBuffer()
+		defer releaseIndexBuffer(indexBuf)
+		indexBuf.newUniq[string(name[:len(name)-1])] = true
+		if len(name) > len(indexBuf.reverseName) {
+			indexBuf.reverseName = make([]byte, len(name)*2)
+		}
+		reverseName := indexBuf.reverseName[:len(name)]
+		RowBinary.ReverseBytesTo(reverseName, name)
+		if err := u.parseName(name, reverseName, treeDate, days, version, false, indexBuf); err != nil {
+			t.Fatalf("parseName() got error: %v", err)
+		}
+		if want := 4 * (10 + 3 + len(name)); indexBuf.wb.Used != want {
+			t.Errorf("parseName() wrote %d bytes, want %d", indexBuf.wb.Used, want)
+		}
+	})
+
 	t.Run("budget ignores the previous record", func(t *testing.T) {
 		// the guard has to measure a fresh buffer: a record that fits must not be
 		// rejected because an earlier record left the buffer nearly full

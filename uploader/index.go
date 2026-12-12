@@ -49,21 +49,34 @@ func (u *Index) parseName(name, reverseName []byte, treeDate, days uint16, versi
 
 	// The rows written below are the full name once for the tree and once
 	// reversed for the reverse tree, twice more (direct and reversed) unless the
-	// daily index is disabled, and one per ancestor level, each row being the
-	// date, the level, a varint-prefixed name and the version. The buffer writes
-	// do no bounds checking of their own, so this guard has to bound every byte
-	// written: one row short, WriteBytes truncates at the end of the buffer and
-	// the trailing WriteUint32 panics on the empty remainder.
+	// daily index is disabled, and one per ancestor level not yet in newUniq,
+	// each row being the date, the level, a varint-prefixed name and the version.
+	// The buffer writes do no bounds checking of their own, so this guard has to
+	// bound every byte written: one row short, WriteBytes truncates at the end of
+	// the buffer and the trailing WriteUint32 panics on the empty remainder.
 	copies := 2 // tree, reverse tree
 	if !disableDailyIndex {
 		copies = 4 // plus the daily direct and reverse rows
 	}
-	rowSize := indexRowSize + uvarintLen(uint64(len(name))) + len(name)
 
-	// the row count times the longest name can pass a 32-bit int, compare in uint64.
 	// Reset first: the budget must not depend on the previous record's leftovers.
 	indexBuf.wb.Reset()
-	if uint64(copies+level-1)*uint64(rowSize) >= uint64(indexBuf.wb.FreeSize()) {
+	free := uint64(indexBuf.wb.FreeSize())
+
+	// The full-name rows are exact. The ancestors are summed by their real
+	// prefix length, walking the chain like the writer below (read-only, newUniq
+	// is only filled once the record is known to fit). uint64 cannot wrap here.
+	need := uint64(copies) * uint64(indexRowSize+uvarintLen(uint64(len(name)))+len(name))
+	p = name
+	for l = level - 1; l > 0 && need < free; l-- {
+		index = bytes.LastIndexByte(p, '.')
+		if indexBuf.newUniq[unsafeString(p[:index+1])] {
+			break
+		}
+		need += uint64(indexRowSize + uvarintLen(uint64(index+1)) + index + 1)
+		p = p[:index]
+	}
+	if need >= free {
 		return errBufOverflow
 	}
 
