@@ -330,6 +330,7 @@ func (app *App) Start() (err error) {
 			receiver.DropFuture(uint32(conf.Prometheus.DropFuture.Value().Seconds())),
 			receiver.DropPast(uint32(conf.Prometheus.DropPast.Value().Seconds())),
 			receiver.DropLongerThan(conf.Prometheus.DropLongerThan),
+			receiver.MaxInflightRequests(conf.Prometheus.MaxInflightRequests),
 			receiver.BlacklistRegex(conf.Common.BlacklistRegex),
 		)
 
@@ -348,6 +349,7 @@ func (app *App) Start() (err error) {
 			receiver.DropFuture(uint32(conf.TelegrafHttpJson.DropFuture.Value().Seconds())),
 			receiver.DropPast(uint32(conf.TelegrafHttpJson.DropPast.Value().Seconds())),
 			receiver.DropLongerThan(conf.TelegrafHttpJson.DropLongerThan),
+			receiver.MaxInflightRequests(conf.TelegrafHttpJson.MaxInflightRequests),
 			receiver.ConcatChar(conf.TelegrafHttpJson.Concat),
 			receiver.BlacklistRegex(conf.Common.BlacklistRegex),
 		)

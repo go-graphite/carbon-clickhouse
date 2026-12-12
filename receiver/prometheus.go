@@ -2,7 +2,6 @@ package receiver
 
 import (
 	"context"
-	"io/ioutil"
 	"math"
 	"net"
 	"net/http"
@@ -171,9 +170,34 @@ func (rcv *PrometheusRemoteWrite) unpackDefault(ctx context.Context, bufBody []b
 }
 
 func (rcv *PrometheusRemoteWrite) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	compressed, err := ioutil.ReadAll(r.Body)
+	// Take an in-flight slot before reading anything: the number of requests
+	// pinning a write buffer and a decoded body is bounded by the gate, not by
+	// the number of open connections.
+	if !rcv.acquireInflight() {
+		atomic.AddUint64(&rcv.stat.rejected, 1)
+		w.Header().Set("Retry-After", "5")
+		http.Error(w, "carbon-clickhouse too many concurrent requests", http.StatusServiceUnavailable)
+		return
+	}
+	defer rcv.releaseInflight()
+
+	compressed, bodyStatus, err := readLimitedBody(w, r)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		http.Error(w, err.Error(), bodyStatus)
+		return
+	}
+
+	// Check the claimed decoded length before allocating: a small body can
+	// declare a decompression bomb far above maxSnappyDecodedSize, and snappy
+	// allocates the declared length before it can reject the payload as
+	// corrupt, so the check also keeps maxSnappyDecodedOverhead free.
+	decodedLen, err := snappy.DecodedLen(compressed)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if !snappyDecodedLenAllowed(decodedLen, len(compressed)) {
+		http.Error(w, "snappy decoded block is too large", http.StatusRequestEntityTooLarge)
 		return
 	}
 
@@ -199,7 +223,7 @@ func (rcv *PrometheusRemoteWrite) Addr() net.Addr {
 }
 
 func (rcv *PrometheusRemoteWrite) Stat(send func(metric string, value float64)) {
-	rcv.SendStat(send, "samplesReceived", "errors", "futureDropped", "pastDropped", "tooLongDropped", "blacklistRegexDropped")
+	rcv.SendStat(send, "samplesReceived", "errors", "futureDropped", "pastDropped", "tooLongDropped", "blacklistRegexDropped", "rejected")
 }
 
 // Listen bind port. Receive messages and send to out channel
