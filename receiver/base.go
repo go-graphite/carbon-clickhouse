@@ -2,10 +2,10 @@ package receiver
 
 import (
 	"fmt"
+	"hash/maphash"
 	"net/http"
 	"regexp"
 	"sort"
-	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -39,12 +39,13 @@ type Base struct {
 		blacklistRegexDropped uint64 // atomic
 	}
 	// droppedList is the ring of recorded drops, guarded by droppedListMu.
-	// droppedListLast holds the name of the last recorded drop so a series is
-	// recorded once, not once per dropped point; droppedListLastSet keeps the
-	// zero-value "" from suppressing the first empty-name entry.
+	// droppedListLast identifies (full length plus hash) the last recorded
+	// drop so a series is recorded once, not once per dropped point. It keeps
+	// no reference to the name; droppedListLastSet keeps the zero value from
+	// suppressing the first entry (including the empty name).
 	droppedList        [droppedListSize]string
 	droppedListNext    int
-	droppedListLast    string
+	droppedListLast    droppedID
 	droppedListLastSet bool
 	droppedListMu      sync.Mutex
 	parseThreads       int
@@ -125,6 +126,16 @@ func (base *Base) DroppedHandler(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// droppedSeed seeds the identity hash of recorded drops.
+var droppedSeed = maphash.MakeSeed()
+
+// droppedID identifies a metric name without retaining it, so two names that
+// share the truncated display prefix still differ.
+type droppedID struct {
+	n    int
+	hash uint64
+}
+
 // droppedName truncates a metric name to droppedNameMax bytes so that a ring
 // entry stays small whatever the sender sends.
 func droppedName(name string) string {
@@ -135,6 +146,7 @@ func droppedName(name string) string {
 }
 
 func (base *Base) saveDropped(name string, nowTime uint32, metricTime uint32, value float64) {
+	id := droppedID{len(name), maphash.String(droppedSeed, name)}
 	name = droppedName(name)
 
 	base.droppedListMu.Lock()
@@ -144,12 +156,12 @@ func (base *Base) saveDropped(name string, nowTime uint32, metricTime uint32, va
 	// droppedListLastSet guard matters for the empty name: droppedListLast's
 	// zero value is "", which must not suppress the first empty-name entry
 	// (the prometheus fast path records drops with an empty name).
-	if base.droppedListLastSet && name == base.droppedListLast {
+	if base.droppedListLastSet && id == base.droppedListLast {
 		base.droppedListMu.Unlock()
 		return
 	}
 	base.droppedListLastSet = true
-	base.droppedListLast = strings.Clone(name)
+	base.droppedListLast = id
 	s := fmt.Sprintf("rcv:%d\tname:%s\ttimestamp:%d\tvalue:%#v", nowTime, name, metricTime, value)
 
 	base.droppedList[base.droppedListNext%droppedListSize] = s

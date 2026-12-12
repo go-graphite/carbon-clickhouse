@@ -117,12 +117,9 @@ func TestSaveDroppedBytesPath(t *testing.T) {
 		t.Errorf("ring entry %q does not carry the cloned name", entry)
 	}
 
-	// Bind the sentinel clone: without strings.Clone, droppedListLast would
-	// alias the corrupted buffer, and this distinct-name drop would be
-	// compared against "XXXXXXXX" — either wrongly deduped (if it aliased)
-	// or, with the alias, pinning a parse buffer alive. A distinct name must
-	// be recorded.
-	if !base.isDropString("other.metric", now, now-3600, 1) {
+	// The dedup identity must not alias the (now corrupted) parse buffer: a
+	// distinct name equal to the corrupted bytes must still be recorded.
+	if !base.isDropString("XXXXXXXX", now, now-3600, 1) {
 		t.Fatal("isDropString did not drop a second past-dated point")
 	}
 	base.droppedListMu.Lock()
@@ -135,6 +132,22 @@ func TestSaveDroppedBytesPath(t *testing.T) {
 	base.droppedListMu.Unlock()
 	if recorded != 2 {
 		t.Errorf("ring holds %d entries after two distinct series, want 2", recorded)
+	}
+}
+
+// TestSaveDroppedSharedPrefix: distinct series that share the truncated
+// display prefix must each be recorded.
+func TestSaveDroppedSharedPrefix(t *testing.T) {
+	base := &Base{}
+	base.Init(zap.NewNop(), tags.DisabledTagConfig(), DropPast(60))
+
+	now := uint32(time.Now().Unix())
+	prefix := strings.Repeat("x", droppedNameMax)
+	for _, n := range []string{prefix + ".cpu.first", prefix + ".cpu.second", prefix + ".cpu.second"} {
+		base.isDropString(n, now, now-3600, 1)
+	}
+	if base.droppedListNext != 2 {
+		t.Errorf("ring holds %d entries, want 2 (consecutive repeat collapsed, distinct long names kept)", base.droppedListNext)
 	}
 }
 
