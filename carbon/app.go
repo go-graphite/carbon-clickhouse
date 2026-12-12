@@ -312,6 +312,7 @@ func (app *App) Start() (err error) {
 			receiver.DropFuture(uint32(conf.Grpc.DropFuture.Value().Seconds())),
 			receiver.DropPast(uint32(conf.Grpc.DropPast.Value().Seconds())),
 			receiver.DropLongerThan(conf.Grpc.DropLongerThan),
+			receiver.MaxConcurrentStreams(conf.Grpc.MaxConcurrentStreams),
 			receiver.BlacklistRegex(conf.Common.BlacklistRegex),
 		)
 
