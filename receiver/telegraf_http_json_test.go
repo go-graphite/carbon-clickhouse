@@ -3,6 +3,7 @@ package receiver
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -415,6 +416,103 @@ func TestTelegrafPerFieldCostBounded(t *testing.T) {
 			t.Fatalf("process with a cancelled context took %v", elapsed)
 		}
 	})
+}
+
+// countTelegrafPoints decodes the graphite points of one delivered write
+// buffer: uvarint name length, name, then value(8) timestamp(4) days(2)
+// version(4).
+func countTelegrafPoints(t *testing.T, b []byte) int {
+	t.Helper()
+	n := 0
+	for len(b) > 0 {
+		l, k := binary.Uvarint(b)
+		if k <= 0 || uint64(len(b)-k) < l+18 {
+			t.Fatalf("malformed write buffer at point %d", n)
+		}
+		b = b[k+int(l)+18:]
+		n++
+	}
+	return n
+}
+
+// TestTelegrafDeliversAllAssembledPoints pins the partial-flush invariant on
+// what actually reaches writeChan: the points of a rejected request, including
+// the final partially filled buffer, are delivered and match samplesReceived.
+func TestTelegrafDeliversAllAssembledPoints(t *testing.T) {
+	writeChan := make(chan *RowBinary.WriteBuffer, 4096)
+	rcv := telegrafTestReceiver(t, writeChan)
+
+	// ~30 KiB per assembled point: ~17 points per 512 KiB buffer, rejected by
+	// the request budget part-way through the 3000 fields.
+	body := telegrafTestBody(t, "budget", strings.Repeat("!", 10000), 3000)
+	before := atomic.LoadUint64(&rcv.stat.samplesReceived)
+	if err := rcv.process(context.Background(), body); !errors.Is(err, errTelegrafPayloadTooLarge) {
+		t.Fatalf("process error = %v, want %v", err, errTelegrafPayloadTooLarge)
+	}
+	counted := atomic.LoadUint64(&rcv.stat.samplesReceived) - before
+
+	close(writeChan)
+	var delivered, buffers, lastPoints int
+	for wb := range writeChan {
+		lastPoints = countTelegrafPoints(t, wb.Bytes())
+		delivered += lastPoints
+		buffers++
+		wb.Release()
+	}
+	if counted == 0 || buffers < 2 {
+		t.Fatalf("counted %d points in %d buffers, want a multi-buffer partial success", counted, buffers)
+	}
+	if uint64(delivered) != counted {
+		t.Fatalf("delivered %d points to writeChan, samplesReceived delta = %d (final buffer held %d points)", delivered, counted, lastPoints)
+	}
+}
+
+// TestTelegrafOversizedFieldKeyRejectedBeforeEscape: a numeric field whose raw
+// key already exceeds the writer's per-point bound must not be escaped (up to
+// 3x its size) or copied before it is rejected.
+func TestTelegrafOversizedFieldKeyRejectedBeforeEscape(t *testing.T) {
+	writeChan := make(chan *RowBinary.WriteBuffer, 8)
+	rcv := telegrafTestReceiver(t, writeChan)
+
+	const keyLen = 4 << 20
+	body := []byte(`{"metrics":[{"name":"m","timestamp":1670348700,"fields":{"` +
+		strings.Repeat("!", keyLen) + `":1}}]}`)
+
+	runtime.GC()
+	var m0, m1 runtime.MemStats
+	runtime.ReadMemStats(&m0)
+	err := rcv.process(context.Background(), body)
+	runtime.ReadMemStats(&m1)
+	alloc := m1.TotalAlloc - m0.TotalAlloc
+
+	if !errors.Is(err, errTelegrafPayloadTooLarge) {
+		t.Fatalf("process error = %v, want %v", err, errTelegrafPayloadTooLarge)
+	}
+	// decoding the body costs about keyLen; escaping would add 3x keyLen
+	// plus builder growth on top
+	t.Logf("TotalAlloc %d MiB for a %d MiB key", alloc>>20, keyLen>>20)
+	if alloc > 2*keyLen {
+		t.Errorf("TotalAlloc %d MiB for a %d MiB key: the key was escaped before the size check", alloc>>20, keyLen>>20)
+	}
+	if atomic.LoadUint64(&rcv.stat.tooLongDropped) == 0 {
+		t.Error("tooLongDropped was not incremented")
+	}
+}
+
+// TestTelegrafBodyCap: ServeHTTP must not read more than maxTelegrafBodyBytes.
+func TestTelegrafBodyCap(t *testing.T) {
+	rcv := telegrafTestReceiver(t, make(chan *RowBinary.WriteBuffer, 1))
+	body := append([]byte(`{"metrics":[]}`), bytes.Repeat([]byte(" "), maxTelegrafBodyBytes)...)
+	rec := httptest.NewRecorder()
+	rcv.ServeHTTP(rec, httptest.NewRequest("POST", "/", bytes.NewReader(body)))
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusRequestEntityTooLarge)
+	}
+	rec = httptest.NewRecorder()
+	rcv.ServeHTTP(rec, httptest.NewRequest("POST", "/", bytes.NewReader(body[:maxTelegrafBodyBytes])))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status at the cap = %d, want %d", rec.Code, http.StatusOK)
+	}
 }
 
 func BenchmarkTelegrafHttpJson5(b *testing.B) {

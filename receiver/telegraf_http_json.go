@@ -20,6 +20,9 @@ import (
 )
 
 const (
+	// maxTelegrafBodyBytes caps the request body read by ServeHTTP; larger
+	// bodies answer 413 before anything is decoded.
+	maxTelegrafBodyBytes = 64 << 20
 	// maxTelegrafName mirrors the gRPC receiver's name cap
 	// (receiver/grpc.go:110).
 	maxTelegrafName = 16384
@@ -32,7 +35,7 @@ const (
 	maxTelegrafFields = 10000
 	// maxTelegrafSerializedBytes bounds the total number of assembled name
 	// bytes one request may produce, so per-request work stays proportional
-	// to this budget instead of to fields x escaped tags. 64 MiB leaves room
+	// to this budget instead of to fields x escaped tags. 64 MiB (the body cap) leaves room
 	// for a realistic 1000-metric batch with verbose container tags while
 	// still bounding hostile tag-amplification. (An 8 MiB budget was tried
 	// and rejected a realistic 1000-metric batch mid-way.)
@@ -162,6 +165,14 @@ metricsLoop:
 			sb.WriteString(metricName)
 
 			if f != "value" {
+				// Escaping never shortens a key, so a raw key above the
+				// writer's per-point bound can only produce a doomed point:
+				// reject it before escape.PathTo allocates up to 3x its size.
+				if len(f) > RowBinary.WriteBufferSize-50 {
+					atomic.AddUint64(&rcv.stat.tooLongDropped, 1)
+					err = errTelegrafPayloadTooLarge
+					break metricsLoop
+				}
 				sb.WriteString(rcv.concatCharacter)
 				escape.PathTo(f, &sb)
 			}
@@ -204,8 +215,13 @@ metricsLoop:
 }
 
 func (rcv *TelegrafHttpJson) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	body, err := ioutil.ReadAll(r.Body)
+	body, err := ioutil.ReadAll(http.MaxBytesReader(w, r.Body, maxTelegrafBodyBytes))
 	if err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			http.Error(w, err.Error(), http.StatusRequestEntityTooLarge)
+			return
+		}
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
