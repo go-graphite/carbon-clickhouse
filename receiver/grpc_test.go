@@ -398,8 +398,8 @@ func TestGRPCConcurrentStreamCap(t *testing.T) {
 		}
 	})
 
-	t.Run("default cap keeps 256 concurrent streams", func(t *testing.T) {
-		const calls = 256 // the built-in default max-concurrent-streams
+	t.Run("default cap admits exactly 256 concurrent streams", func(t *testing.T) {
+		const calls = 300 // more than the built-in default max-concurrent-streams
 
 		g, gate := startGRPCTestReceiver(t, 0, DropFuture(60))
 		client := grpcTestClient(t, g)
@@ -409,19 +409,24 @@ func TestGRPCConcurrentStreamCap(t *testing.T) {
 
 		errs, waitCalls := storeConcurrently(t, client, calls, 120*time.Second)
 
-		inflight, settled := waitSettled(200*time.Millisecond, 20*time.Second)
-		if !settled {
-			t.Fatalf("concurrency never settled: %d of %d concurrent calls are in flight", inflight, calls)
+		// Wait for the server to reach the cap, then check no handler beyond
+		// it is admitted while the gate stays closed.
+		const want = 256 // documented default; deliberately not the constant
+		deadline := time.Now().Add(20 * time.Second)
+		for doStoreGoroutines() < want && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
 		}
-		t.Logf("default max-concurrent-streams calls=%d in-flight-requests=%d", calls, inflight)
+		for end := time.Now().Add(300 * time.Millisecond); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+			if n := doStoreGoroutines(); n != want {
+				t.Fatalf("%d handlers in flight with the gate closed, want exactly %d (default cap)", n, want)
+			}
+		}
+		t.Logf("default max-concurrent-streams: %d of %d calls in flight (%d buffers held by the drainer)",
+			want, calls, gate.count())
 
 		gate.open()
 		waitCalls()
 
-		if inflight < calls/2 {
-			t.Errorf("%d concurrent Store calls reached the writer, want about %d: "+
-				"the default cap must not refuse a 256-stream peer", inflight, calls)
-		}
 		if codes := grpcErrorCodes(errs); len(codes) > 0 {
 			t.Errorf("%d of %d concurrent Store calls failed once the drain was released: %v",
 				len(codes), calls, codes)
@@ -445,11 +450,7 @@ func TestGRPCMaxConcurrentStreamsOption(t *testing.T) {
 	if g.maxConcurrentStreams != 0 {
 		t.Fatalf("maxConcurrentStreams = %d, want 0 (default fallback at Listen)", g.maxConcurrentStreams)
 	}
-	// Listen's fallback: the effective cap is DefaultMaxConcurrentStreams.
-	maxStreams := g.maxConcurrentStreams
-	if maxStreams == 0 {
-		maxStreams = DefaultMaxConcurrentStreams
-	}
+	maxStreams := g.effectiveMaxConcurrentStreams()
 	if maxStreams != 256 {
 		t.Fatalf("effective cap = %d, want 256", maxStreams)
 	}

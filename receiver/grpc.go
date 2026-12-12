@@ -21,11 +21,22 @@ import (
 // connection may have in flight when max-concurrent-streams is not configured.
 // Every in-flight Store call pins a WriteBuffer until the writer takes it, so
 // this bounds the buffers one connection can retain. The bound is per
-// connection: a peer that opens several connections multiplies it, and the
-// decoded request payload itself (up to grpc-go's 4 MiB receive limit) is also
-// held while a call is in flight: at the default that is
-// 256 x (4 MiB + 512 KiB) ~= 1.15 GiB per connection.
+// connection: a peer that opens several connections multiplies it. The decoded
+// request is also held while a call is in flight. grpc-go's 4 MiB receive
+// limit bounds the serialized message, not its decoded size: every metric and
+// point is a separate heap object, so the decoded payload can take
+// substantially more memory than 4 MiB. No tight per-connection memory bound
+// follows from the stream limit alone.
 const DefaultMaxConcurrentStreams uint32 = 256
+
+// effectiveMaxConcurrentStreams is the stream limit Listen advertises: the
+// configured value, or DefaultMaxConcurrentStreams when unset (0).
+func (g *GRPC) effectiveMaxConcurrentStreams() uint32 {
+	if g.maxConcurrentStreams == 0 {
+		return DefaultMaxConcurrentStreams
+	}
+	return g.maxConcurrentStreams
+}
 
 // GRPC receive metrics from GRPC connections
 type GRPC struct {
@@ -79,10 +90,7 @@ func (g *GRPC) Listen(addr *net.TCPAddr) error {
 			return err
 		}
 
-		maxStreams := g.maxConcurrentStreams
-		if maxStreams == 0 {
-			maxStreams = DefaultMaxConcurrentStreams
-		}
+		maxStreams := g.effectiveMaxConcurrentStreams()
 
 		g.logger.Info("grpc max concurrent streams", zap.Uint32("max", maxStreams))
 		s := grpc.NewServer(grpc.MaxConcurrentStreams(maxStreams))
