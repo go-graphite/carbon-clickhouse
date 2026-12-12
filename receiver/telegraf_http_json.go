@@ -184,6 +184,10 @@ func (rcv *TelegrafHttpJson) Listen(addr *net.TCPAddr) error {
 
 		rcv.Go(func(ctx context.Context) {
 			if err := s.Serve(tcpListener); err != nil {
+				if ctx.Err() != nil {
+					// shutting down: the listener was closed on purpose
+					return
+				}
 				rcv.logger.Fatal("failed to serve", zap.Error(err))
 			}
 

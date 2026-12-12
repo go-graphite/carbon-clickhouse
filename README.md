@@ -273,3 +273,25 @@ enabled = false
 #     "* host.measurement* template_match=none",
 # ] 
 ```
+
+## Request limits
+
+The HTTP listeners bound what one request may cost before it is parsed, so a
+single oversized or hostile request is answered with a status instead of being
+expanded in memory:
+
+| Limit | Default | Answer when exceeded |
+| --- | --- | --- |
+| Request body (prometheus remote-write, telegraf HTTP JSON) | 64 MiB | `413` |
+| Snappy decoded payload (prometheus remote-write) | 64 MiB | `413` |
+| Labels per time series (prometheus remote-write) | 256 | `400` |
+| Label bytes per time series, after percent-escaping (prometheus remote-write) | 64 KiB | `400` |
+
+The defaults are fixed values, not configuration options. A real Prometheus
+remote-write batch stays far below them: a series carries a few dozen labels
+at most, and a batch of a few thousand samples is megabytes decoded. A series
+over a label budget comes from a misconfigured (or non-Prometheus) client; the
+`400` body names the budget that was hit. Note that a budget error late in a
+multi-series body answers `400` while the series already accepted before it
+stay spooled — Prometheus does not retry `4xx`, so the prefix is kept and the
+remainder is dropped.

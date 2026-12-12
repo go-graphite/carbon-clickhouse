@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"net/url"
 	"sort"
 
@@ -21,6 +22,46 @@ type prometheusMetricBuffer struct {
 	metric      []string // ["name", "key1", "value1", ...]
 	metricUsed  int
 	// labelsEncoded bytes.Buffer
+
+	// labelLimit and labelBytesLimit override maxPromLabelsPerSeries and
+	// maxPromLabelBytesPerSeries; zero selects the default. Tests that measure
+	// the parse of a series above the production cap set them.
+	labelLimit      int
+	labelBytesLimit int
+}
+
+const (
+	// maxPromLabelsPerSeries is the number of labels one TimeSeries may carry.
+	// A real Prometheus series carries tens, not hundreds, so 256 leaves ample
+	// room. The client picks the count and each counted label costs about 420
+	// bytes of heap however few bytes declared it (a minimal empty label is 6
+	// decoded bytes), so without the cap a bounded request body expands into an
+	// unbounded per-request allocation.
+	maxPromLabelsPerSeries = 256
+
+	// maxPromLabelBytesPerSeries is the total size of the label names and
+	// values of one TimeSeries after percent-escaping, which can triple a byte.
+	// With the count cap it bounds the per-series representation to a small
+	// multiple of the bytes the client actually sent.
+	maxPromLabelBytesPerSeries = 64 << 10
+)
+
+// errLabelBudget is returned for a TimeSeries that carries more labels, or more
+// label bytes, than maxPromLabelsPerSeries and maxPromLabelBytesPerSeries
+// allow. It is a client error: the prometheus receiver answers HTTP 400 for it.
+var errLabelBudget = errors.New("label budget exceeded")
+
+// budgets returns the label count and the escaped label byte budgets of one
+// TimeSeries.
+func (mb *prometheusMetricBuffer) budgets() (labelBudget, byteBudget int) {
+	labelBudget, byteBudget = mb.labelLimit, mb.labelBytesLimit
+	if labelBudget <= 0 {
+		labelBudget = maxPromLabelsPerSeries
+	}
+	if byteBudget <= 0 {
+		byteBudget = maxPromLabelBytesPerSeries
+	}
+	return labelBudget, byteBudget
 }
 
 func newPrometheusMetricBuffer() *prometheusMetricBuffer {
@@ -56,6 +97,23 @@ func shouldQueryEscape(b []byte) bool {
 	return false
 }
 
+// escapedLen returns the number of bytes url.QueryEscape would produce for b
+// without allocating the escaped string: an unreserved byte stays one byte, a
+// space becomes "+", and every other byte becomes "%XX".
+func escapedLen(b []byte) int {
+	n := 0
+	for i := 0; i < len(b); i++ {
+		if b[i] == ' ' {
+			n++
+		} else if shouldEscapeByte(b[i]) {
+			n += 3
+		} else {
+			n++
+		}
+	}
+	return n
+}
+
 func (mb *prometheusMetricBuffer) urlQueryEscape(b []byte) string {
 	bs := unsafeString(b)
 	if !shouldQueryEscape(b) {
@@ -77,7 +135,10 @@ func (mb *prometheusMetricBuffer) urlQueryEscape(b []byte) string {
 // consuming a core early, rare enough that ctx.Err() stays off the per-label
 // path. The label count of one TimeSeries is chosen by the client, so the walk
 // needs a cancellation point of its own. Must stay a power of two.
-const labelContextCheckInterval = 1 << 10
+// The interval sits below maxPromLabelsPerSeries so the cadence still fires
+// inside one production series (at labelIndex 0 and again mid-series), not
+// only at the first label.
+const labelContextCheckInterval = 1 << 7
 
 // timeSeries returns (["metric_name", "key1", "value1", "key2", "value2", ...], firstSamplesOffset, error)
 func (mb *prometheusMetricBuffer) timeSeries(ctx context.Context, tsBody []byte) ([]string, int, error) {
@@ -88,6 +149,9 @@ func (mb *prometheusMetricBuffer) timeSeries(ctx context.Context, tsBody []byte)
 	var err error
 	var samplesOffset int
 	var firstLabelLen int
+	var labelBytes int
+
+	labelBudget, byteBudget := mb.budgets()
 
 	for len(ts) > 0 {
 		switch ts[0] {
@@ -131,7 +195,23 @@ func (mb *prometheusMetricBuffer) timeSeries(ctx context.Context, tsBody []byte)
 				}
 			}
 			if mb.labels[labelIndex].name != nil && mb.labels[labelIndex].value != nil {
+				labelBytes += escapedLen(mb.labels[labelIndex].name) + escapedLen(mb.labels[labelIndex].value)
 				labelIndex++
+
+				// Both budgets are checked where a label is counted, before the
+				// walk builds any more of the series: the label count and the
+				// label sizes are chosen by the client, so exceeding them is a
+				// client error, not a parse failure. The context check above
+				// comes first, so a request whose client is gone aborts without
+				// being walked at all.
+				if labelIndex > labelBudget {
+					return nil, 0, fmt.Errorf("%w: %d labels in one time series, limit %d",
+						errLabelBudget, labelIndex, labelBudget)
+				}
+				if labelBytes > byteBudget {
+					return nil, 0, fmt.Errorf("%w: %d bytes of labels in one time series, limit %d",
+						errLabelBudget, labelBytes, byteBudget)
+				}
 			}
 
 			continue

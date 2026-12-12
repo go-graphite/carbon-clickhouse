@@ -2,6 +2,7 @@ package receiver
 
 import (
 	"context"
+	"errors"
 	"io/ioutil"
 	"math"
 	"net"
@@ -185,6 +186,11 @@ func (rcv *PrometheusRemoteWrite) ServeHTTP(w http.ResponseWriter, r *http.Reque
 
 	err = rcv.unpackFast(r.Context(), reqBuf)
 	if err != nil {
+		if errors.Is(err, errLabelBudget) {
+			// the client declared more labels than one series may carry
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
@@ -225,6 +231,10 @@ func (rcv *PrometheusRemoteWrite) Listen(addr *net.TCPAddr) error {
 
 		rcv.Go(func(ctx context.Context) {
 			if err := s.Serve(tcpListener); err != nil {
+				if ctx.Err() != nil {
+					// shutting down: the listener was closed on purpose
+					return
+				}
 				rcv.logger.Fatal("failed to serve", zap.Error(err))
 			}
 
