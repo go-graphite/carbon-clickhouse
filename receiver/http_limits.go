@@ -13,8 +13,10 @@ const (
 
 	// maxSnappyDecodedSize is the maximum accepted decoded length of the
 	// snappy payload in the prometheus receiver, a defence against snappy
-	// bombs whose small compressed body claims a huge decoded size.
-	maxSnappyDecodedSize = 256 << 20
+	// bombs whose small compressed body claims a huge decoded size. It is the
+	// absolute bound on what one request expands into, so it matches the body
+	// cap: real remote-write requests are megabytes decoded, not tens of.
+	maxSnappyDecodedSize = 64 << 20
 )
 
 // readLimitedBody reads the request body up to maxHTTPBodySize. On error it

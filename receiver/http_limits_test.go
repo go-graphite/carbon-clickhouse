@@ -81,6 +81,18 @@ func TestPrometheusSnappyBomb(t *testing.T) {
 	expectNoSpoolData(t, writeChan)
 }
 
+// TestSnappyDecodedLimit pins the documented bound on what one prometheus
+// request may be expanded into: the decoded payload is capped at the body cap,
+// so a request cannot grow beyond it (README, "Request limits").
+func TestSnappyDecodedLimit(t *testing.T) {
+	if maxSnappyDecodedSize != 64<<20 {
+		t.Fatalf("maxSnappyDecodedSize = %d, want the documented 64 MiB", maxSnappyDecodedSize)
+	}
+	if maxSnappyDecodedSize > maxHTTPBodySize {
+		t.Fatalf("maxSnappyDecodedSize (%d) exceeds maxHTTPBodySize (%d)", maxSnappyDecodedSize, maxHTTPBodySize)
+	}
+}
+
 func TestTelegrafBodyTooLarge(t *testing.T) {
 	writeChan := make(chan *RowBinary.WriteBuffer, 1)
 	rcv, err := New("telegraf+http+json://127.0.0.1:0", tags.DisabledTagConfig(),

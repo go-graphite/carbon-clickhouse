@@ -2,6 +2,7 @@ package receiver
 
 import (
 	"context"
+	"errors"
 	"math"
 	"net"
 	"net/http"
@@ -212,6 +213,11 @@ func (rcv *PrometheusRemoteWrite) ServeHTTP(w http.ResponseWriter, r *http.Reque
 
 	err = rcv.unpackFast(r.Context(), reqBuf)
 	if err != nil {
+		if errors.Is(err, errLabelBudget) {
+			// the client declared more labels than one series may carry
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
