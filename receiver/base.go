@@ -1,6 +1,7 @@
 package receiver
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"regexp"
@@ -66,6 +67,27 @@ func (base *Base) Init(logger *zap.Logger, config tags.TagConfig, opts ...Option
 	for _, optApply := range opts {
 		optApply(base)
 	}
+}
+
+// senderCtx returns the receiver's stop context. Hand-off loops inside
+// connection handlers select on it, so a send parked at shutdown is released by
+// cancellation instead of waiting for a parse thread that has already returned.
+// A receiver that is not started yet has no context: the result is then never
+// done, which keeps direct handler calls usable before Start.
+//
+// The result is race-free only when called before Start or from a goroutine
+// started by Base.Go (the handlers): doStop rewrites the context after Stop
+// returns, so an untracked caller races and, after Stop, falls back to a
+// never-cancelled context. The net/http and gRPC handlers run as tracked
+// goroutines via StartFunc's Go wrapper.
+func (base *Base) senderCtx() context.Context {
+	ctx := context.Background()
+	if base.WithCtx != nil {
+		base.WithCtx(func(c context.Context) {
+			ctx = c
+		})
+	}
+	return ctx
 }
 
 func (base *Base) isDrop(nowTime uint32, metricTime uint32) bool {

@@ -39,6 +39,11 @@ func (rcv *TCP) HandleConnection(conn net.Conn) {
 
 	logger := rcv.logger.With(zap.String("peer", conn.RemoteAddr().String()))
 
+	// The parse threads return on ctx.Done, so the parseChan hand-off below
+	// selects on the same context: a sender parked there at shutdown would
+	// otherwise never be received and would hang Stop.
+	ctx := rcv.senderCtx()
+
 	finished := make(chan bool)
 	defer close(finished)
 
@@ -91,8 +96,14 @@ func (rcv *TCP) HandleConnection(conn net.Conn) {
 				buffer.Used = chunkSize
 			}
 
-			rcv.parseChan <- buffer
-			buffer = newBuffer
+			select {
+			case rcv.parseChan <- buffer:
+				buffer = newBuffer
+			case <-ctx.Done():
+				buffer.Release()
+				newBuffer.Release()
+				return
+			}
 		}
 	}
 }
