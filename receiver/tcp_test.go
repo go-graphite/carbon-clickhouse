@@ -8,8 +8,9 @@ import (
 	"math"
 	"net"
 	"runtime"
+	"runtime/pprof"
+	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -241,17 +242,10 @@ func TestStopReturnsWhileSendersParked(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		// Wait for the handler to be inside the connection (not still in
-		// accept), so the Stop below parks it in the hand-off rather than
-		// closing a socket nobody is reading yet.
-		tcpRcv := rcv.(*TCP)
-		deadline := time.Now().Add(3 * time.Second)
-		for atomic.LoadInt64(&tcpRcv.stat.active) < 1 && time.Now().Before(deadline) {
-			time.Sleep(2 * time.Millisecond)
-		}
-		if atomic.LoadInt64(&tcpRcv.stat.active) < 1 {
-			t.Fatal("handler never entered the connection")
-		}
+		// Do not Stop before the handler is provably parked on the hand-off:
+		// closing the socket earlier would end it through a read error and
+		// the test would pass even with a bare send.
+		waitParked(t, "(*TCP).HandleConnection(")
 
 		stopDone := make(chan struct{})
 		go func() {
@@ -386,12 +380,9 @@ func TestUDPStopReturnsWhileReceiveWorkerParked(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Unlike the TCP handler, the UDP receive worker publishes no counter that
-	// would show it inside the connection, so the park cannot be polled for:
-	// give it a bounded settle to consume the datagram and block on the
-	// hand-off. Without a parse thread nothing ever receives, so it stays
-	// parked there.
-	time.Sleep(100 * time.Millisecond)
+	// Only Stop once the worker is provably parked on the hand-off (see
+	// waitParked), not after a guessed settle time.
+	waitParked(t, "(*UDP).receiveWorker(")
 
 	stopDone := make(chan struct{})
 	go func() {
@@ -437,10 +428,7 @@ func TestPickleStopReturnsWhileSenderParked(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Same settle as the UDP case: the frame has to be read before the handler
-	// can park on the hand-off, and with no parse thread nothing ever receives
-	// it afterwards.
-	time.Sleep(100 * time.Millisecond)
+	waitParked(t, "(*Pickle).HandleConnection(")
 
 	stopDone := make(chan struct{})
 	go func() {
@@ -453,6 +441,33 @@ func TestPickleStopReturnsWhileSenderParked(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("pickle: Stop() did not return within 3s (handler parked on parseChan)")
 	}
+}
+
+// waitParked polls the goroutine dump until a goroutine whose frame contains
+// fn is blocked in a channel send or select, which is where the parseChan
+// hand-off parks it (a bare send shows as "chan send", the cancellable one as
+// "select"). All other blocking points of these loops are network reads
+// ("IO wait"), so the state cannot be reached any other way. parseChan is
+// unbuffered and no parse thread runs, so once parked the goroutine stays
+// there until cancelled: Stop is then exercised against a real parked sender
+// with no timing assumption.
+func waitParked(t *testing.T, fn string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		var buf bytes.Buffer
+		pprof.Lookup("goroutine").WriteTo(&buf, 2)
+		for _, g := range strings.Split(buf.String(), "\n\n") {
+			head, _, _ := strings.Cut(g, "\n")
+			if strings.Contains(g, fn) &&
+				(strings.HasPrefix(head[strings.Index(head, "[")+1:], "chan send") ||
+					strings.HasPrefix(head[strings.Index(head, "[")+1:], "select")) {
+				return
+			}
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	t.Fatalf("no goroutine parked on the hand-off in %s", fn)
 }
 
 // pickleFrame prefixes payload with a 4-byte big-endian length, as expected
