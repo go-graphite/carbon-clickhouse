@@ -249,7 +249,9 @@ concat = "."
 
 # Golang pprof + some extra locations
 #
-# Last 1000 points dropped by "drop-future", "drop-past" and "drop-longer-than" rules:
+# Last 1000 series dropped by "drop-future", "drop-past" and "drop-longer-than"
+# rules (one entry per consecutively distinct series name, not per point;
+# names truncated to 64 bytes):
 # /debug/receive/tcp/dropped/
 # /debug/receive/udp/dropped/
 # /debug/receive/pickle/dropped/
