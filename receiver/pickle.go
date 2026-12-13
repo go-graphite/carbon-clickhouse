@@ -19,8 +19,10 @@ import (
 // strings above it: raising this without raising that starts failing
 // legitimate BINSTRINGs between the two values. og-rek additionally caps the
 // decoder's per-message working set (stack/memo/opcode counts, see its
-// ogorek.go), so the worst-case memory of one frame is ~320 MiB — a single
-// legal 64 MiB BINSTRING retains ~256 MiB on its own, bounded only here.
+// ogorek.go), sized so every legitimate graphite pickle up to this limit still
+// decodes. Measured peak heap of one frame: ~256 MiB for a single legal 64 MiB
+// BINSTRING (bounded only here), 0.4-0.8 GiB for a legal dense frame (its own
+// decoded tree) and up to ~0.7 GiB for the worst attack shape the caps admit.
 const maxPickleMessageSize = 67108864
 
 // Pickle receive metrics from TCP connections

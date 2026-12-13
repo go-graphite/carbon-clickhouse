@@ -92,33 +92,42 @@ const (
 // end the process at the price of a 64 MiB upload.
 //
 // LOCAL PATCH, not upstream og-rek.
-// A real graphite pickle costs ~8 opcodes and ~3 memo entries per point, so
-// the memo cap binds first: ~349k points, i.e. a dense payload of ~21 MiB.
-// That is ~21x the stock carbon frame limit (1 MiB) and ~2x a common
-// operator raise of it (10 MiB); a message above one of the caps is a plain
-// decode error, so the listener drops it and keeps serving. The worst
-// per-message working set under all caps is ~320 MiB (a full dense payload
-// retains ~187 MiB live, a single legal 64 MiB BINSTRING ~256 MiB — that one
-// is bounded by MaxBinStringLen and the frame cap, not by the caps here).
+// A real graphite pickle costs ~8 opcodes and ~3 memo entries per point, and
+// the caps must sit above what a full 64 MiB frame (the listener's fixed,
+// non-configurable limit) legitimately carries, or a sender with a large batch
+// would lose data that decoded fine before them: that is 2.3M points for the
+// densest realistic shape (protocol 4, 8-byte names, 29 bytes per point), so
+// ~18.5M opcodes and ~6.9M memo entries. A message above one of the caps is a
+// plain decode error, so the listener drops it and keeps serving.
+//
+// The memo is a slice for the dense MEMOIZE/BINPUT case (16 bytes an entry,
+// see memoTable), which is what makes a memo cap that high affordable: the
+// string-keyed map it replaces cost ~90 bytes an entry. Measured worst-case
+// working sets per message, all dominated by what the caps still admit (a legal
+// dense 64 MiB frame needs 0.4-0.8 GiB for its decoded tree on its own):
+// a single legal 64 MiB BINSTRING 256 MiB (bounded by MaxBinStringLen and the
+// frame cap, not by the caps here), a MEMOIZE run 0.47 GiB, a NONE+APPEND list
+// 0.67 GiB, a SETITEM dict 0.6 GiB (that one is bounded by the frame, not by a
+// cap: 6.7M entries).
 const (
 	// MaxStackDepth is the most items the decoder stack may hold at once. A
 	// slot is 16 bytes, so this bounds the stack at a few MiB (2.9 measured).
+	// CPython flushes its batched APPENDS every 1000 items, so a real pickle
+	// never gets near it.
 	MaxStackDepth = 1 << 16
 
-	// MaxMemoEntries is the most memo entries one message may create. Each
-	// entry costs an itoa key on top of the map slot, and entries are never
-	// released before the message ends. Sized so a dense ~21 MiB batch (the
-	// largest a raised carbon frame limit plausibly carries) still decodes;
-	// the table itself retains ~89 MiB at the cap (measured), released when
-	// the message ends.
-	MaxMemoEntries = 1 << 20
+	// MaxMemoEntries is the most memo entries one message may create. Entries
+	// are never released before the message ends. 8M entries is ~2.8M points,
+	// i.e. 24 bytes a point in a 64 MiB frame, below the smallest real point;
+	// the table itself retains 128 MiB at the cap.
+	MaxMemoEntries = 1 << 23
 
 	// MaxOpsPerMessage is the most opcodes one message may carry. It is the
 	// backstop for growth the two caps above cannot see, such as a list that
-	// gains one element per two input bytes through APPEND. Above the memo
-	// ceiling in points (~524k at 8 opcodes each), it only ever bites
-	// attack shapes, never a legitimate dense payload.
-	MaxOpsPerMessage = 1 << 22
+	// gains one element per two input bytes through APPEND. 21M opcodes is
+	// 2.6M points at 8 opcodes each, i.e. 25 bytes a point in a 64 MiB frame,
+	// so it only ever bites attack shapes, never a legitimate dense payload.
+	MaxOpsPerMessage = 5 << 22
 )
 
 var errNotImplemented = errors.New("unimplemented opcode")
@@ -148,7 +157,7 @@ type Tuple []interface{}
 type Decoder struct {
 	r     *bufio.Reader
 	stack []interface{}
-	memo  map[string]interface{}
+	memo  memoTable // LOCAL PATCH, not upstream: see memoTable
 
 	// a reusable buffer that can be used by the various decoding functions
 	// functions using this should call buf.Reset to clear the old contents
@@ -161,7 +170,7 @@ type Decoder struct {
 // NewDecoder constructs a new Decoder which will decode the pickle stream in r.
 func NewDecoder(r io.Reader) *Decoder {
 	reader := bufio.NewReader(r)
-	return &Decoder{r: reader, stack: make([]interface{}, 0), memo: make(map[string]interface{})}
+	return &Decoder{r: reader, stack: make([]interface{}, 0)}
 }
 
 // Decode decodes the pickle stream and returns the result or an error.
@@ -187,8 +196,8 @@ loop:
 		if len(d.stack) > MaxStackDepth {
 			return nil, fmt.Errorf("pickle: stack depth %d exceeds %d items", len(d.stack), MaxStackDepth)
 		}
-		if len(d.memo) > MaxMemoEntries {
-			return nil, fmt.Errorf("pickle: memo entries %d exceeds %d", len(d.memo), MaxMemoEntries)
+		if n := d.memo.len(); n > MaxMemoEntries {
+			return nil, fmt.Errorf("pickle: memo entries %d exceeds %d", n, MaxMemoEntries)
 		}
 		if insn > MaxOpsPerMessage {
 			return nil, fmt.Errorf("pickle: opcodes %d exceeds %d per message", insn, MaxOpsPerMessage)
@@ -800,7 +809,7 @@ func (d *Decoder) get() error {
 	if err != nil {
 		return err
 	}
-	v, ok := d.memo[string(line)]
+	v, ok := d.memo.getKey(string(line))
 	if !ok {
 		return fmt.Errorf("pickle: memo: key error %q", line)
 	}
@@ -814,7 +823,7 @@ func (d *Decoder) binGet() error {
 		return err
 	}
 
-	v, ok := d.memo[strconv.Itoa(int(b))]
+	v, ok := d.memo.get(int(b))
 	if !ok {
 		return fmt.Errorf("pickle: memo: key error %d", b)
 	}
@@ -833,7 +842,7 @@ func (d *Decoder) longBinGet() error {
 		return err
 	}
 	v := binary.LittleEndian.Uint32(b[:])
-	vv, ok := d.memo[strconv.Itoa(int(v))]
+	vv, ok := d.memo.get(int(v))
 	if !ok {
 		return fmt.Errorf("pickle: memo: key error %d", v)
 	}
@@ -910,7 +919,7 @@ func (d *Decoder) loadPut() error {
 	if len(d.stack) < 1 {
 		return errStackUnderflow
 	}
-	d.memo[string(line)] = d.stack[len(d.stack)-1]
+	d.memo.putKey(string(line), d.stack[len(d.stack)-1])
 	return nil
 }
 
@@ -923,7 +932,7 @@ func (d *Decoder) binPut() error {
 		return err
 	}
 
-	d.memo[strconv.Itoa(int(b))] = d.stack[len(d.stack)-1]
+	d.memo.put(int(b), d.stack[len(d.stack)-1])
 	return nil
 }
 
@@ -937,7 +946,7 @@ func (d *Decoder) longBinPut() error {
 		return err
 	}
 	v := binary.LittleEndian.Uint32(b[:])
-	d.memo[strconv.Itoa(int(v))] = d.stack[len(d.stack)-1]
+	d.memo.put(int(v), d.stack[len(d.stack)-1])
 	return nil
 }
 
@@ -1031,7 +1040,7 @@ func (d *Decoder) loadMemoize() error {
 	if len(d.stack) < 1 {
 		return errStackUnderflow
 	}
-	d.memo[strconv.Itoa(len(d.memo))] = d.stack[len(d.stack)-1]
+	d.memo.put(d.memo.len(), d.stack[len(d.stack)-1])
 	return nil
 }
 
@@ -1077,4 +1086,77 @@ func decodeLong(data string) (*big.Int, error) {
 		decoded.Neg(decoded)
 	}
 	return decoded, nil
+}
+
+// memoTable is the decoder memo.
+//
+// LOCAL PATCH, not upstream: upstream keeps map[string]interface{} keyed by a
+// fresh strconv.Itoa per PUT/MEMOIZE, which costs ~90 bytes per entry and made
+// the memo the dominant amplifier of a MEMOIZE run (126x the input). Keys are
+// still the same set of strings with the same semantics (a text GET/PUT key
+// shares its slot with the BINPUT index only when it is the canonical decimal
+// form of it), but the common dense case - MEMOIZE and sequential BINPUT, which
+// is what CPython emits - is a plain slice at 16 bytes per entry. Anything else
+// (a gap, a negative or huge index, a non-canonical text key) falls back to a
+// map, so a hostile LONG_BINPUT index never sizes an allocation.
+type memoTable struct {
+	dense  []interface{}       // dense[i] is the entry for key i, for 0 <= i < len(dense)
+	sparse map[int]interface{} // integer keys outside dense
+	text   map[string]interface{}
+}
+
+// len is the number of distinct keys, as len() of the old map was.
+func (m *memoTable) len() int { return len(m.dense) + len(m.sparse) + len(m.text) }
+
+func (m *memoTable) get(i int) (interface{}, bool) {
+	if i >= 0 && i < len(m.dense) {
+		return m.dense[i], true
+	}
+	v, ok := m.sparse[i]
+	return v, ok
+}
+
+func (m *memoTable) put(i int, v interface{}) {
+	switch {
+	case i >= 0 && i < len(m.dense):
+		m.dense[i] = v
+	case i == len(m.dense):
+		m.dense = append(m.dense, v)
+		// the key moves to dense; it must not exist twice
+		delete(m.sparse, i)
+	default:
+		if m.sparse == nil {
+			m.sparse = make(map[int]interface{})
+		}
+		m.sparse[i] = v
+	}
+}
+
+// intKey reports the integer a text key stands for, if it is the canonical
+// decimal form of one (the only text that strconv.Itoa could have produced).
+func intKey(k string) (int, bool) {
+	i, err := strconv.Atoi(k)
+	if err != nil || strconv.Itoa(i) != k {
+		return 0, false
+	}
+	return i, true
+}
+
+func (m *memoTable) getKey(k string) (interface{}, bool) {
+	if i, ok := intKey(k); ok {
+		return m.get(i)
+	}
+	v, ok := m.text[k]
+	return v, ok
+}
+
+func (m *memoTable) putKey(k string, v interface{}) {
+	if i, ok := intKey(k); ok {
+		m.put(i, v)
+		return
+	}
+	if m.text == nil {
+		m.text = make(map[string]interface{})
+	}
+	m.text[k] = v
 }

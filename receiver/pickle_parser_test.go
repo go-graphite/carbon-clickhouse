@@ -225,7 +225,7 @@ func TestPickleDecoderResourceCaps(t *testing.T) {
 		// 'N' then just over MaxMemoEntries MEMOIZE opcodes: before the cap
 		// each insert cost a fresh strconv.Itoa key (measured at 126x the
 		// input), and the memo is never released before the message ends.
-		const memoOps = (1 << 20) + 2
+		const memoOps = (1 << 23) + 2
 		body := make([]byte, 1, 2+memoOps)
 		body[0] = 'N'
 		for i := 0; i < memoOps; i++ {
@@ -239,12 +239,13 @@ func TestPickleDecoderResourceCaps(t *testing.T) {
 		if !strings.Contains(err.Error(), "memo entries") {
 			t.Errorf("ParseMessage error = %v, want a memo entries rejection", err)
 		}
-		// the cap admits a real-world dense batch (~1 Mi of memo entries);
-		// the bound is the full working set of that table (167.9 MiB
-		// measured, 176.2 under -race), still ~40x below the unbounded
-		// pre-fix growth
-		if alloc > 224*mib {
-			t.Errorf("allocated %.1f MiB for a %d-byte frame, want at most %d MiB", float64(alloc)/mib, len(body), 224)
+		// the cap admits a full 64 MiB frame of real-world dense points (8 Mi
+		// of memo entries, a 16-byte slice slot each); the bound is the total
+		// allocated filling that table, slice growth garbage included (~790
+		// MiB measured, of which ~130 MiB live at the cap), still ~8x below
+		// the unbounded pre-fix growth of a 64 MiB frame
+		if alloc > 1024*mib {
+			t.Errorf("allocated %.1f MiB for a %d-byte frame, want at most %d MiB", float64(alloc)/mib, len(body), 1024)
 		}
 	})
 
@@ -273,7 +274,7 @@ func TestPickleDecoderResourceCaps(t *testing.T) {
 		// ']' then NONE+APPEND pairs: the stack stays one deep and the memo
 		// stays empty, so neither of the caps above can bite; only the opcode
 		// budget stops a list that grows one element per two input bytes.
-		const pairs = 1 << 21
+		const pairs = 5<<21 + 1
 		body := make([]byte, 0, 2+2*pairs)
 		body = append(body, ']')
 		for i := 0; i < pairs; i++ {
@@ -287,15 +288,103 @@ func TestPickleDecoderResourceCaps(t *testing.T) {
 		if !strings.Contains(err.Error(), "opcodes") {
 			t.Errorf("ParseMessage error = %v, want an opcode count rejection", err)
 		}
-		// each appended None is boxed fresh (~80 bytes measured per element),
-		// so the run stops at ~213 MiB of allocation; unbounded before
-		if alloc > 256*mib {
-			t.Errorf("allocated %.1f MiB for a %d-byte frame, want at most %d MiB", float64(alloc)/mib, len(body), 256)
+		// the list grows 16 bytes an element plus slice growth garbage, so the
+		// run stops at ~1.2 GiB of total allocation (~0.65 GiB live at once)
+		// for the 21 MiB frame that reaches the cap; unbounded before
+		if alloc > 1536*mib {
+			t.Errorf("allocated %.1f MiB for a %d-byte frame, want at most %d MiB", float64(alloc)/mib, len(body), 1536)
 		}
 	})
 
-	// The caps must not touch legitimate traffic: a real graphite payload of a
-	// few thousand points sits orders of magnitude below every cap.
+	// The caps must not touch legitimate traffic up to the largest frame the
+	// listener accepts. The frames below are built opcode for opcode like
+	// CPython's output (BINUNICODE name, BININT timestamp, BINFLOAT value, two
+	// TUPLE2, a memo write after each of the three composite items, APPENDS
+	// batches of 1000) for the densest shape of each pickle protocol a sender
+	// plausibly uses: protocol 2 (carbon's default; LONG_BINPUT past 255 memo
+	// entries, 5 bytes each) and protocol 4 (one-byte MEMOIZE and SHORT_BINUNICODE).
+	// Before the memo became a slice and the caps were raised for it, a frame
+	// above ~21 MiB was rejected here, dropping legitimate large batches.
+	t.Run("a full 64 MiB dense graphite frame decodes", func(t *testing.T) {
+		for _, c := range []struct {
+			proto, nameLen int
+		}{
+			{2, 3}, // 39 bytes a point: the densest protocol 2 frame
+			{4, 8}, // 29 bytes a point: the densest protocol 4 frame with a real name
+		} {
+			c := c
+			t.Run("protocol "+strconv.Itoa(c.proto)+" name "+strconv.Itoa(c.nameLen), func(t *testing.T) {
+				body, points := pickleDenseFrame(c.proto, c.nameLen, maxPickleMessageSize)
+				if len(body) < maxPickleMessageSize-200 || len(body) > maxPickleMessageSize {
+					t.Fatalf("test frame is %d bytes, want just under %d", len(body), maxPickleMessageSize)
+				}
+
+				var got int
+				var lastValue float64
+				err := pickle.ParseMessage(body, func(_ string, value float64, _ int64) {
+					got++
+					lastValue = value
+				})
+				if err != nil {
+					t.Fatalf("ParseMessage rejected a legitimate %d-byte, %d-point frame: %v", len(body), points, err)
+				}
+				if got != points {
+					t.Errorf("decoded %d points, want %d", got, points)
+				}
+				if lastValue != 1.5 {
+					t.Errorf("last value = %v, want 1.5", lastValue)
+				}
+			})
+		}
+	})
+
+	// The decoder memo is a slice for dense keys and falls back to maps for
+	// everything else; every way of reaching an entry must behave as the
+	// string-keyed map it replaced did.
+	t.Run("memo keys keep their meaning", func(t *testing.T) {
+		const mi = "J\x07\x00\x00\x00" // BININT 7
+		decode := func(body string) (interface{}, error) {
+			return ogorek.NewDecoder(strings.NewReader(body)).Decode()
+		}
+		for _, c := range []struct {
+			name, body string
+			want       interface{} // nil: must fail
+		}{
+			{"sparse BINPUT then BINGET", mi + "q\xff" + "0" + "h\xff.", int64(7)},
+			{"huge LONG_BINPUT index", mi + "r\xff\xff\xff\xff" + "0" + "j\xff\xff\xff\xff.", int64(7)},
+			{"MEMOIZE counts entries, not the highest key", mi + "q\x05" + "\x94" + "0" + "h\x01.", int64(7)},
+			{"BINPUT overwrites in place", mi + "q\x00" + "0" + "K\x09q\x00" + "0" + "h\x00.", int64(9)},
+			{"dense entry survives a later sparse one", mi + "q\x00" + "q\x03" + "0" + "h\x00.", int64(7)},
+			{"sparse key becomes dense", mi + "q\x01" + "K\x09q\x00" + "0" + "h\x01.", int64(7)},
+			{"text PUT shares a slot with BINPUT", mi + "p0\n" + "0" + "h\x00.", int64(7)},
+			{"text GET reads a BINPUT slot", mi + "q\x00" + "0" + "g0\n.", int64(7)},
+			{"text keys are matched literally", mi + "pabc\n" + "0" + "gabc\n.", int64(7)},
+			{"01 is not 1", mi + "p01\n" + "0" + "g1\n.", nil},
+			{"1 is not 01", mi + "q\x01" + "0" + "g01\n.", nil},
+			{"missing key", mi + "q\x00" + "0" + "h\x01.", nil},
+			{"negative text key", mi + "p-1\n" + "0" + "g-1\n.", int64(7)},
+		} {
+			got, err := decode(c.body)
+			switch {
+			case c.want == nil && err == nil:
+				t.Errorf("%s: decoded %v, want a key error", c.name, got)
+			case c.want != nil && err != nil:
+				t.Errorf("%s: %v", c.name, err)
+			case c.want != nil && got != c.want:
+				t.Errorf("%s: got %v, want %v", c.name, got, c.want)
+			}
+		}
+
+		// a hostile index must not size an allocation
+		alloc := bytesAllocatedBy(func() {
+			decode(mi + "r\xff\xff\xff\xff" + "0" + "j\xff\xff\xff\xff.")
+		})
+		if alloc > 1<<20 {
+			t.Errorf("LONG_BINPUT 0xffffffff allocated %d bytes, want a few KiB", alloc)
+		}
+	})
+
+	// A real graphite payload of a few thousand points sits orders of magnitude below every cap.
 	t.Run("a real-world graphite payload decodes unchanged", func(t *testing.T) {
 		const points = 5000
 		now := uint32(time.Now().Unix())
@@ -326,4 +415,76 @@ func TestPickleDecoderResourceCaps(t *testing.T) {
 				"servers.host_"+strconv.Itoa(points-1)+".cpu.user", points-1)
 		}
 	})
+}
+
+// pickleDenseFrame builds a graphite pickle of dense (name, (ts, value))
+// points, as close to CPython's pickle.dumps(list, protocol) as the decoder can
+// tell, until it is just under limit bytes. It returns the frame and the number
+// of points in it.
+func pickleDenseFrame(proto, nameLen, limit int) ([]byte, int) {
+	var b bytes.Buffer
+	b.Grow(limit)
+	b.Write([]byte{0x80, byte(proto)})
+	memo := 0
+	put := func() {
+		switch {
+		case proto >= 4:
+			b.WriteByte(0x94) // MEMOIZE
+		case memo < 256:
+			b.Write([]byte{'q', byte(memo)})
+		default:
+			b.WriteByte('r')
+			var x [4]byte
+			binary.LittleEndian.PutUint32(x[:], uint32(memo))
+			b.Write(x[:])
+		}
+		memo++
+	}
+	if proto >= 4 {
+		b.Write([]byte{0x95, 0, 0, 0, 0, 0, 0, 0, 0}) // FRAME, length patched below
+	}
+	b.WriteByte(']')
+	put()
+
+	name := bytes.Repeat([]byte{'a'}, nameLen)
+	var tsb [4]byte
+	binary.LittleEndian.PutUint32(tsb[:], 1700000000)
+	var fb [8]byte
+	binary.BigEndian.PutUint64(fb[:], math.Float64bits(1.5))
+
+	points := 0
+	for b.Len() < limit-100 {
+		if points%1000 == 0 { // CPython batches APPENDS by 1000
+			if points > 0 {
+				b.WriteByte('e')
+			}
+			b.WriteByte('(')
+		}
+		if proto >= 4 {
+			b.Write([]byte{0x8c, byte(nameLen)}) // SHORT_BINUNICODE
+		} else {
+			var lb [4]byte
+			binary.LittleEndian.PutUint32(lb[:], uint32(nameLen))
+			b.WriteByte('X')
+			b.Write(lb[:])
+		}
+		b.Write(name)
+		put()
+		b.WriteByte('J')
+		b.Write(tsb[:])
+		b.WriteByte('G')
+		b.Write(fb[:])
+		b.WriteByte(0x86) // TUPLE2
+		put()
+		b.WriteByte(0x86)
+		put()
+		points++
+	}
+	b.WriteString("e.")
+
+	out := b.Bytes()
+	if proto >= 4 {
+		binary.LittleEndian.PutUint64(out[3:], uint64(len(out)-11))
+	}
+	return out, points
 }
