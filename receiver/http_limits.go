@@ -15,8 +15,12 @@ const (
 
 	// maxSnappyDecodedSize is the maximum accepted decoded length of the
 	// snappy payload in the prometheus receiver, a defence against snappy
-	// bombs whose small compressed body claims a huge decoded size.
-	maxSnappyDecodedSize = 256 << 20
+	// bombs whose small compressed body claims a huge decoded size. It is
+	// the absolute bound on what one request expands into, so it matches
+	// the body cap: real remote-write requests are megabytes decoded, not
+	// tens of. (Reconciled with the label-budget port's README "Request
+	// limits" table, which documents 64 MiB.)
+	maxSnappyDecodedSize = 64 << 20
 
 	// maxSnappyDecodedOverhead is the headroom kept free below
 	// maxSnappyDecodedSize. snappy.Decode allocates the declared decoded

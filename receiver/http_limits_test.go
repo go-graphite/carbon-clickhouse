@@ -397,10 +397,13 @@ func TestHTTPInflightCap(t *testing.T) {
 // TestSnappyDecodedLenNoOverflow pins the expansion arithmetic against int32
 // wrap-around: with a compressed body near maxHTTPBodySize, the bound
 // 32*compressedLen+overhead exceeds MaxInt32 and wrapped to a negative number
-// on 32-bit builds, refusing a legitimate payload with 413. The helper takes
-// int64, so the inputs are exercised the same way on every platform.
+// on 32-bit builds, refusing a legitimate payload with 413. The declaration is
+// the largest one the absolute cap accepts, so only the expansion bound can
+// refuse it. The helper takes int64, so the inputs are exercised the same way
+// on every platform.
 func TestSnappyDecodedLenNoOverflow(t *testing.T) {
-	compressedLen, decodedLen := int64(67108857), int64(67108848)
+	compressedLen := int64(maxHTTPBodySize - 7)
+	decodedLen := int64(maxSnappyDecodedSize - maxSnappyDecodedOverhead)
 	wrapped := int32(compressedLen) * maxSnappyExpansion
 	wrapped += maxSnappyDecodedOverhead
 	if wrapped >= 0 {
@@ -461,5 +464,17 @@ func TestHTTPInflightRejectClosesConnection(t *testing.T) {
 				t.Fatal("503 lacks Connection: close")
 			}
 		})
+	}
+}
+
+// TestSnappyDecodedLimit pins the documented bound on what one prometheus
+// request may be expanded into: the decoded payload is capped at the body cap,
+// so a request cannot grow beyond it (README, "Request limits").
+func TestSnappyDecodedLimit(t *testing.T) {
+	if maxSnappyDecodedSize != 64<<20 {
+		t.Fatalf("maxSnappyDecodedSize = %d, want the documented 64 MiB", maxSnappyDecodedSize)
+	}
+	if maxSnappyDecodedSize > maxHTTPBodySize {
+		t.Fatalf("maxSnappyDecodedSize (%d) exceeds maxHTTPBodySize (%d)", maxSnappyDecodedSize, maxHTTPBodySize)
 	}
 }
