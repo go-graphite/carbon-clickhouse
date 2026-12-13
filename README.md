@@ -239,6 +239,13 @@ drop-past = "0s"
 drop-longer-than = 0
 # how many requests this listener serves at once, before answering 503 and
 # Retry-After; each in-flight request pins a write buffer and a decoded body
+# (at the request limits below, up to about 136 MiB: a 64 MiB body, a 63 MiB
+# decoded payload, 8 MiB of escape cache and a 512 KiB write buffer). A
+# request takes its slot before its body is read, so the number of body and
+# decode buffers alive at once is bounded by this setting rather than by the
+# number of open connections; the price is that a client that sends headers
+# and then stalls holds its slot until the fixed 10 s server read timeout
+# ends, so that many such clients can keep other requests at 503 meanwhile
 # (0 or unset = 16)
 max-in-flight-requests = 16
 
@@ -290,7 +297,7 @@ expanded in memory:
 | Limit | Default | Answer when exceeded |
 | --- | --- | --- |
 | Request body (prometheus remote-write, telegraf HTTP JSON) | 64 MiB | `413` |
-| Snappy decoded payload (prometheus remote-write) | 64 MiB | `413` |
+| Snappy decoded payload (prometheus remote-write) | 63 MiB (64 MiB minus 1 MiB decode headroom), and at most 32x the compressed body plus 1 MiB | `413` |
 | Labels per time series (prometheus remote-write) | 256 | `400` |
 | Label bytes per time series, after percent-escaping (prometheus remote-write) | 64 KiB | `400` |
 | Samples per time series (prometheus remote-write) | 2,000 | `400` |
