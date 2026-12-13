@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io/ioutil"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -113,6 +114,12 @@ type Config struct {
 	Pprof            pprofConfig                 `toml:"pprof"`
 	Logging          []zapwriter.Config          `toml:"logging"`
 	TagDesc          tags.TagConfig              `toml:"convert_to_tagged"`
+	// Insecure options found while parsing the uploader [tls] sections, each
+	// prefixed with the upload it came from. They are collected instead of
+	// logged because the config is parsed before zapwriter.ApplyConfig
+	// installs the real logger, and -check-config never installs one: main
+	// reports them once the logger is up (and prints them for -check-config).
+	TLSWarnings []string `toml:"-"`
 }
 
 // NewConfig ...
@@ -299,11 +306,15 @@ func ReadConfig(filename string, exactConfig bool) (*Config, error) {
 		return nil, err
 	}
 
-	for _, u := range cfg.Upload {
+	for name, u := range cfg.Upload {
 		if err := u.Parse(); err != nil {
 			return nil, err
 		}
+		for _, warn := range u.TLSWarnings() {
+			cfg.TLSWarnings = append(cfg.TLSWarnings, fmt.Sprintf("upload %q: %s", name, warn))
+		}
 	}
+	sort.Strings(cfg.TLSWarnings)
 
 	if cfg.Data.UTCDate {
 		rb.SetUTCDate()

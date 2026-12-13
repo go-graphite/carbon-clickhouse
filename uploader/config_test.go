@@ -156,3 +156,45 @@ url = "http://127.0.0.1:8123/"
 		assert.Nil(t, cfg.client.Transport)
 	})
 }
+
+// TestTLSWarningsCollected pins that the [tls] parse warnings are kept on the
+// uploader config instead of being logged: an uploader config is parsed before
+// zapwriter.ApplyConfig installs the real logger (-check-config never installs
+// one at all), so logging from Parse() lands in a nop sink. insecure-skip-verify
+// = true was therefore accepted with zero feedback.
+func TestTLSWarningsCollected(t *testing.T) {
+	caPath, keyPath, certPath := writeSelfSignedCerts(t, t.TempDir())
+
+	parse := func(t *testing.T, insecureSkipVerify string) *Config {
+		t.Helper()
+		var cfg Config
+		require.NoError(t, toml.Unmarshal([]byte(fmt.Sprintf(`
+type = "points"
+url = "https://127.0.0.1:8443/"
+
+[tls]
+ca-cert = [ %q ]
+server-name = "localhost"
+insecure-skip-verify = %s
+
+[[tls.certificates]]
+key = %q
+cert = %q
+`, caPath, insecureSkipVerify, keyPath, certPath)), &cfg))
+		require.NoError(t, cfg.Parse())
+		return &cfg
+	}
+
+	t.Run("InsecureSkipVerify", func(t *testing.T) {
+		cfg := parse(t, "true")
+
+		warns := cfg.TLSWarnings()
+		require.Len(t, warns, 1)
+		assert.Contains(t, warns[0], "InsecureSkipVerify is set to true")
+	})
+
+	t.Run("SecureConfigHasNoWarnings", func(t *testing.T) {
+		cfg := parse(t, "false")
+		assert.Empty(t, cfg.TLSWarnings())
+	})
+}

@@ -6,10 +6,6 @@ import (
 	"net/url"
 	"time"
 
-	"go.uber.org/zap"
-
-	"github.com/lomik/zapwriter"
-
 	"github.com/lomik/carbon-clickhouse/helper/config"
 )
 
@@ -31,6 +27,18 @@ type Config struct {
 	DisableDailyIndex    bool                `toml:"disable-daily-index"`        // do not calculate and upload daily index to ClickHouse
 	hashFunc             func(string) string `toml:"-"`
 	client               *http.Client        `toml:"-"`
+	// insecure options found while parsing tls, kept for the caller to report
+	// once a real logger exists (see TLSWarnings)
+	tlsWarnings []string `toml:"-"`
+}
+
+// TLSWarnings returns the warnings produced while parsing the [tls] section,
+// for example insecure-skip-verify = true. They are not logged here: the config
+// is parsed before zapwriter.ApplyConfig installs the real logger and
+// -check-config never installs one, so logging from Parse() would be lost in a
+// nop sink. The caller reports them after the logger is up.
+func (cfg *Config) TLSWarnings() []string {
+	return cfg.tlsWarnings
 }
 
 func (cfg *Config) Parse() error {
@@ -77,12 +85,7 @@ func (cfg *Config) Parse() error {
 		cfg.client.Transport = &http.Transport{
 			TLSClientConfig: tlsConfig,
 		}
-		if len(warns) > 0 {
-			logger := zapwriter.Logger("config")
-			logger.Warn("insecure options detected, while parsing HTTP Client TLS Config for uploader",
-				zap.Strings("warnings", warns),
-			)
-		}
+		cfg.tlsWarnings = warns
 	}
 
 	return nil
