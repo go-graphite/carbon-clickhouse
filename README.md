@@ -273,3 +273,36 @@ enabled = false
 #     "* host.measurement* template_match=none",
 # ] 
 ```
+
+## Request limits
+
+The HTTP listeners bound what one request may cost before it is parsed, so a
+single oversized or hostile request is answered with a status instead of being
+expanded in memory:
+
+| Limit | Default | Answer when exceeded |
+| --- | --- | --- |
+| Request body (prometheus remote-write, telegraf HTTP JSON) | 64 MiB | `413` |
+| Snappy decoded payload (prometheus remote-write) | 64 MiB | `413` |
+| Labels per time series (prometheus remote-write) | 256 | `400` |
+| Label bytes per time series, after percent-escaping (prometheus remote-write) | 64 KiB | `400` |
+| Samples per time series (prometheus remote-write) | 2,000 | `400` |
+| Spool bytes per request (prometheus remote-write) | 2 GiB | `400` |
+
+The defaults are fixed values, not configuration options. A real Prometheus
+remote-write batch stays far below them: a series carries a few dozen labels
+at most, and a batch of a few thousand samples is megabytes decoded. A series
+over a label or sample budget comes from a misconfigured (or non-Prometheus)
+client; the 2,000 sample limit is remote-write's default `max_samples_per_send`,
+i.e. what a real client sends per series per request. The spool limit is the
+request-wide product of the per-series ones (every sample rewrites its series'
+whole key), so it tracks what the request actually writes: a legitimate dense
+64 MiB body spools between ~1x and ~17x its decoded bytes depending on key
+size (measured up to ~1.1 GiB with 260-byte keys), which the 2 GiB bound covers
+with margin; the envelope edge is around ~560-byte keys, past which a full
+64 MiB body of dense series is refused by policy. A body of series sitting at
+every per-series cap would otherwise spool ~137 GiB. The `400` body names the
+budget that was hit. Note that a budget error late in a
+multi-series body answers `400` while the series whose buffers already flushed
+stay spooled — whatever is still in the current 512 KiB write buffer is
+dropped, and Prometheus does not retry `4xx`, so the remainder is lost.
