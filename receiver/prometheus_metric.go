@@ -19,6 +19,10 @@ type prometheusLabel struct {
 type prometheusMetricBuffer struct {
 	labels      []prometheusLabel
 	queryEscape map[string]string
+	// escapeBytes is the retained size of queryEscape: one len(key) +
+	// len(value) per entry, so the byte budget below can trim a cache whose
+	// entries are few but large.
+	escapeBytes int
 	metric      []string // ["name", "key1", "value1", ...]
 	metricUsed  int
 	// labelsEncoded bytes.Buffer
@@ -44,12 +48,69 @@ const (
 	// With the count cap it bounds the per-series representation to a small
 	// multiple of the bytes the client actually sent.
 	maxPromLabelBytesPerSeries = 64 << 10
+
+	// maxPromQueryEscapeEntries caps the per-request escape cache by count.
+	// One entry per distinct percent-escaping label name and value: a 4 MiB
+	// body of in-budget series carried 225 000 of them, ~6 bytes of retained
+	// heap per decoded byte and ~14 churned, so an uncached count turns the
+	// 64 MiB decoded ceiling above into ~390 MB of live heap per request.
+	// 64k entries leave room for every label a real series family repeats
+	// (they number in the hundreds) and bound the cache at about 8 MB,
+	// together with the byte cap below (measured 7.5 MB / 65 500 small
+	// entries).
+	maxPromQueryEscapeEntries = 64 << 10
+
+	// maxPromQueryEscapeBytes caps the same cache by size. A count cap
+	// alone misses the byte-shaped body: a few series, each inside the
+	// label budgets, with large distinct escaping values plateaus at a few
+	// thousand entries and retains ~4x the decoded bytes (~260 MiB at the
+	// 64 MiB ceiling, measured) because every entry is a full label value.
+	// A real series family repeats its labels, so it loses nothing to a
+	// byte trim; a byte-shaped client pays recomputation like a count-
+	// shaped one. The bound is the cache itself, not a multiple of the
+	// request.
+	maxPromQueryEscapeBytes = 8 << 20
+
+	// maxPromSamplesPerSeries is the number of samples one TimeSeries may
+	// carry. Every sample rewrites the whole label set into the spool, so
+	// without the cap one series at the 64 KiB label budget with 20 000
+	// samples spooled 1.3 GB from a 426 KiB request (3 080x). 2000 is
+	// remote-write's default max_samples_per_send, i.e. what a real client
+	// sends per series in one request.
+	maxPromSamplesPerSeries = 2000
+
+	// maxPromSpoolBytesPerRequest bounds what one request may write into the
+	// spool: every sample rewrites its series' whole (label-capped) key, so
+	// per-series caps alone still leave the request-level product - a 64 MiB
+	// body of series at all the caps above spools ~137 GiB (measured). The
+	// charge mirrors WriteGraphitePointTagged, so the bound is absolute: a
+	// request cannot write more spool than this, whatever its shape. A
+	// legitimate dense 64 MiB body spools 1.1x its decoded bytes with
+	// 1-byte keys, 5.5x with 60-byte keys and 17x with 260-byte keys
+	// (measured), i.e. up to ~1.1 GiB; 2 GiB covers that with margin while
+	// cutting the all-caps attack by ~70x.
+	maxPromSpoolBytesPerRequest = 2 << 30
+
+	// promSpoolPointOverhead is charged per decoded sample on top of the
+	// series' key bytes: the key's length prefix, the key/label separators
+	// are charged separately per series, and the fixed columns of one
+	// spooled point (value, timestamps, days, version: 18 bytes) plus slack.
+	promSpoolPointOverhead = 32
 )
 
 // errLabelBudget is returned for a TimeSeries that carries more labels, or more
 // label bytes, than maxPromLabelsPerSeries and maxPromLabelBytesPerSeries
 // allow. It is a client error: the prometheus receiver answers HTTP 400 for it.
 var errLabelBudget = errors.New("label budget exceeded")
+
+// errSampleBudget is returned for a TimeSeries that carries more samples than
+// maxPromSamplesPerSeries. Also a client error: HTTP 400.
+var errSampleBudget = errors.New("sample budget exceeded")
+
+// errSpoolBudget is returned when the samples of one request would write
+// more than maxPromSpoolBytesPerRequest into the spool. Also a client error:
+// HTTP 400.
+var errSpoolBudget = errors.New("spool budget exceeded")
 
 // budgets returns the label count and the escaped label byte budgets of one
 // TimeSeries.
@@ -126,7 +187,21 @@ func (mb *prometheusMetricBuffer) urlQueryEscape(b []byte) string {
 	}
 
 	v = url.QueryEscape(bs)
+	// Trim rather than grow with the request. The cache dedupes the labels a
+	// series family repeats, and those stay far below the caps; a client
+	// that sends more than maxPromQueryEscapeEntries distinct escaping
+	// values, or more than maxPromQueryEscapeBytes of them, pays
+	// recomputation, which is what an LRU would charge every hit in
+	// allocated list nodes on this hot path. clear keeps the map's
+	// buckets, so a trim allocates nothing and the next entries reuse
+	// them.
+	cost := len(bs) + len(v)
+	if len(mb.queryEscape) >= maxPromQueryEscapeEntries || mb.escapeBytes+cost > maxPromQueryEscapeBytes {
+		clear(mb.queryEscape)
+		mb.escapeBytes = 0
+	}
 	mb.queryEscape[bs] = v
+	mb.escapeBytes += cost
 	return v
 }
 
