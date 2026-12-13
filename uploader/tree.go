@@ -69,8 +69,8 @@ func (u *Tree) parseFile(filename string, out io.Writer) (uint64, map[string]boo
 
 LineLoop:
 	for {
-		name, err := reader.ReadRecord()
-		if err != nil { // io.EOF or corrupted file
+		name, ok := u.nextRecord(reader, "tree", filename)
+		if !ok {
 			break
 		}
 
