@@ -222,8 +222,8 @@ func (w *Writer) worker(ctx context.Context) {
 					return
 				}
 
-				err = w.onFinish(filename)
-				if err != nil {
+				// local err: the shared one is written by the worker loop concurrently
+				if err := w.onFinish(filename); err != nil {
 					w.logger.Error("onFinish callback failed", zap.String("filename", filename), zap.Error(err))
 				}
 			}(fn)
