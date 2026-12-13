@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 
@@ -49,7 +50,14 @@ func (u *Points) parseAndFilter(filename string, out io.Writer) (uint64, error) 
 	for {
 		name, err := reader.ReadRecord()
 		if err != nil { // io.EOF or corrupted file
-			break
+			if errors.Is(err, io.EOF) {
+				return n, nil
+			}
+			// A truncated or corrupted chunk must fail the batch (it is
+			// retried by the backoff machinery) instead of being uploaded
+			// as a shorter, "successful" one: the intact prefix is counted,
+			// the error tells the caller what was lost
+			return n, err
 		}
 
 		blacklisted := false
@@ -68,8 +76,6 @@ func (u *Points) parseAndFilter(filename string, out io.Writer) (uint64, error) 
 			n++
 		}
 	}
-
-	return n, nil
 }
 
 func (u *Points) upload(ctx context.Context, logger *zap.Logger, filename string) (uint64, error) {
