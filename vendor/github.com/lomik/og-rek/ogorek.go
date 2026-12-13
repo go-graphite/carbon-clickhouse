@@ -84,6 +84,43 @@ const (
 	opFrame           = '\x95' // indicate the beginning of a new frame
 )
 
+// The caps below bound the working set one message may build. The frame cap in
+// the pickle listener (64 MiB) bounds how many bytes a message may carry, not
+// what the decoder spends on them: a run of one-byte opcodes that only pushes
+// (NONE, DUP) or only memoizes (MEMOIZE, 0x94) allocated 84x and 126x the input
+// in measurement, so one legal frame could build a multi-GiB stack or memo and
+// end the process at the price of a 64 MiB upload.
+//
+// LOCAL PATCH, not upstream og-rek.
+// A real graphite pickle costs ~8 opcodes and ~3 memo entries per point, so
+// the memo cap binds first: ~349k points, i.e. a dense payload of ~21 MiB.
+// That is ~21x the stock carbon frame limit (1 MiB) and ~2x a common
+// operator raise of it (10 MiB); a message above one of the caps is a plain
+// decode error, so the listener drops it and keeps serving. The worst
+// per-message working set under all caps is ~320 MiB (a full dense payload
+// retains ~187 MiB live, a single legal 64 MiB BINSTRING ~256 MiB — that one
+// is bounded by MaxBinStringLen and the frame cap, not by the caps here).
+const (
+	// MaxStackDepth is the most items the decoder stack may hold at once. A
+	// slot is 16 bytes, so this bounds the stack at a few MiB (2.9 measured).
+	MaxStackDepth = 1 << 16
+
+	// MaxMemoEntries is the most memo entries one message may create. Each
+	// entry costs an itoa key on top of the map slot, and entries are never
+	// released before the message ends. Sized so a dense ~21 MiB batch (the
+	// largest a raised carbon frame limit plausibly carries) still decodes;
+	// the table itself retains ~89 MiB at the cap (measured), released when
+	// the message ends.
+	MaxMemoEntries = 1 << 20
+
+	// MaxOpsPerMessage is the most opcodes one message may carry. It is the
+	// backstop for growth the two caps above cannot see, such as a list that
+	// gains one element per two input bytes through APPEND. Above the memo
+	// ceiling in points (~524k at 8 opcodes each), it only ever bites
+	// attack shapes, never a legitimate dense payload.
+	MaxOpsPerMessage = 1 << 22
+)
+
 var errNotImplemented = errors.New("unimplemented opcode")
 var ErrInvalidPickleVersion = errors.New("invalid pickle version")
 var errNoMarker = errors.New("no marker in stack")
@@ -142,6 +179,20 @@ loop:
 		}
 
 		insn++
+
+		// LOCAL PATCH, not upstream: see MaxStackDepth, MaxMemoEntries and
+		// MaxOpsPerMessage. No opcode pushes or memoizes more than one item, so
+		// checking here bounds the working set to one item past a cap before it
+		// grows any further, and costs three comparisons per opcode.
+		if len(d.stack) > MaxStackDepth {
+			return nil, fmt.Errorf("pickle: stack depth %d exceeds %d items", len(d.stack), MaxStackDepth)
+		}
+		if len(d.memo) > MaxMemoEntries {
+			return nil, fmt.Errorf("pickle: memo entries %d exceeds %d", len(d.memo), MaxMemoEntries)
+		}
+		if insn > MaxOpsPerMessage {
+			return nil, fmt.Errorf("pickle: opcodes %d exceeds %d per message", insn, MaxOpsPerMessage)
+		}
 
 		switch key {
 		case opMark:

@@ -17,7 +17,10 @@ import (
 // maxPickleMessageSize bounds one pickle frame. Keep in sync with og-rek's
 // MaxBinStringLen (vendor/github.com/lomik/og-rek), which rejects inner
 // strings above it: raising this without raising that starts failing
-// legitimate BINSTRINGs between the two values.
+// legitimate BINSTRINGs between the two values. og-rek additionally caps the
+// decoder's per-message working set (stack/memo/opcode counts, see its
+// ogorek.go), so the worst-case memory of one frame is ~320 MiB — a single
+// legal 64 MiB BINSTRING retains ~256 MiB on its own, bounded only here.
 const maxPickleMessageSize = 67108864
 
 // Pickle receive metrics from TCP connections
