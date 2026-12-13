@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 
@@ -49,7 +50,15 @@ func (u *Points) parseAndFilter(filename string, out io.Writer) (uint64, error) 
 	for {
 		name, err := reader.ReadRecord()
 		if err != nil { // io.EOF or corrupted file
-			break
+			if errors.Is(err, io.EOF) {
+				return n, nil
+			}
+			// A truncated or corrupted chunk must fail the upload (it is
+			// retried by the worker, which quarantines it after maxAttempts)
+			// instead of being uploaded as a shorter, "successful" one: the
+			// intact prefix is counted, the error tells the caller what was
+			// lost
+			return n, err
 		}
 
 		blacklisted := false
@@ -68,8 +77,6 @@ func (u *Points) parseAndFilter(filename string, out io.Writer) (uint64, error) 
 			n++
 		}
 	}
-
-	return n, nil
 }
 
 func (u *Points) upload(ctx context.Context, logger *zap.Logger, filename string) (uint64, error) {
@@ -90,11 +97,20 @@ func (u *Points) upload(ctx context.Context, logger *zap.Logger, filename string
 		)
 		uploadResult <- err
 		if err != nil {
-			_ = pipeReader.CloseWithError(err)
+			// marked, so the parse loop cannot mistake the pipe close for a
+			// parse failure of the file it is streaming (see uploadFailure)
+			_ = pipeReader.CloseWithError(&uploadFailure{err})
 		}
 	})
 
 	n, err = u.parseAndFilter(filename, out)
+	if err != nil && !isUploadSide(err) {
+		// the spool file is the problem and re-reading it cannot help: name it,
+		// so the worker can tell a chunk that cannot be parsed from a transient
+		// upload failure (see fileParseError). A pipe closed by the INSERT side
+		// is left bare: no file gets the blame for it.
+		err = &fileParseError{file: filename, err: err}
+	}
 	if err == nil {
 		err = out.Flush()
 	}

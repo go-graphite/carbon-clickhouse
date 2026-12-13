@@ -3,6 +3,7 @@ package uploader
 import (
 	"compress/gzip"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"io/ioutil"
@@ -24,20 +25,22 @@ import (
 type Base struct {
 	stop.Struct
 	sync.Mutex
-	name    string
-	path    string
-	config  *Config
-	queue   chan string
-	inQueue map[string]bool
-	logger  *zap.Logger
-	handler func(ctx context.Context, logger *zap.Logger, filename string) (uint64, error) // upload single file
-	query   string
+	name     string
+	path     string
+	config   *Config
+	queue    chan string
+	inQueue  map[string]bool
+	logger   *zap.Logger
+	handler  func(ctx context.Context, logger *zap.Logger, filename string) (uint64, error) // upload single file
+	query    string
+	attempts map[string]int // consecutive parse failures per spool file; guarded by the mutex
 
 	stat struct {
 		uploaded        uint32
 		uploadedMetrics uint64
 		uploadTime      uint64
 		errors          uint32
+		quarantined     uint32
 		delay           int64
 		unhandled       uint32 // @TODO: maxUnhandled
 	}
@@ -55,6 +58,9 @@ func (u *Base) Stat(send func(metric string, value float64)) {
 
 	errors := atomic.SwapUint32(&u.stat.errors, 0)
 	send("errors", float64(errors))
+
+	quarantined := atomic.SwapUint32(&u.stat.quarantined, 0)
+	send("quarantined", float64(quarantined))
 
 	delay := atomic.LoadInt64(&u.stat.delay)
 	send("delay", float64(delay))
@@ -195,10 +201,33 @@ func (u *Base) uploadWorker(ctx context.Context) {
 					zap.Duration("time", duration),
 				)
 
+				// A file that fails to PARSE is a terminal failure: it gets
+				// maxAttempts consecutive attempts and is then quarantined,
+				// so it stops occupying this worker and its unreadable bytes
+				// stay inspectable on disk instead of being retried forever.
+				// An upload failure that belongs to no single file (ClickHouse
+				// down, a failing INSERT) is never attributed to a file: it
+				// only retries and never quarantines anything.
+				var parseErr *fileParseError
+				if errors.As(err, &parseErr) {
+					if attempts := u.failAttempt(parseErr.file); attempts >= maxAttempts {
+						if !u.quarantine(logger, parseErr.file, err, attempts) {
+							// the chunk is still in the spool where the
+							// rescan finds it: do not spin on it here
+							u.clearAttempts(parseErr.file)
+						}
+						u.RemoveFromQueue(filename)
+						// the blocking chunk is gone, so the next queue entry
+						// is handled right away
+						continue
+					}
+				}
+
 				time.Sleep(time.Second)
 			} else {
 				atomic.AddUint32(&u.stat.uploaded, 1)
 				atomic.AddUint64(&u.stat.uploadedMetrics, n)
+				u.clearAttempts(filename)
 				logger.Info("handle success",
 					zap.Uint64("metrics", n),
 					zap.Duration("time", duration),

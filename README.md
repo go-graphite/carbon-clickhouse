@@ -273,3 +273,61 @@ enabled = false
 #     "* host.measurement* template_match=none",
 # ] 
 ```
+
+## Unparseable chunks and quarantine
+
+A chunk that cannot be parsed again is the one upload failure the uploader does
+not retry forever, and it tells the two cases apart by *whose* failure it is:
+
+- The INSERT failed (ClickHouse down, a 500 answer, timeout, connection reset -
+  including a server that rejects the request before consuming its body, e.g. an
+  auth failure, a missing table or INSERT grant, an exhausted quota or a proxy
+  error, which aborts the transfer mid-stream): the error belongs to no single
+  file, so the chunk is retried - the worker pauses a second and the periodic
+  rescan of `data.path/<uploader>` re-queues it - for as long as the incident
+  lasts. Nothing is ever quarantined because of a failing or unreachable
+  ClickHouse.
+- A spool file could not be parsed (its last record was cut short by a
+  finalization failure, a corrupt or truncated compressed block, a read error on
+  the spool): the file is the problem, and re-reading it cannot help. It gets
+  `3` consecutive attempts (a small fixed number, not a config key), and is then
+  moved - unchanged, under its spool name - into the `quarantine` subdirectory
+  next to the spool, e.g. `data.path/quarantine/default.123`. A loud
+  `unparseable spool chunk quarantined, not retried` error names the file, the
+  quarantine path, the attempt count and the parse error, the uploader counter
+  `quarantined` goes up by one, and the worker moves on to the next chunk
+  without the one-second pause the retry would have cost.
+
+Quarantining moves the chunk out of `data.path` itself rather than only marking
+its symlink: every spool scanner (`writer.LinkAll`, the self-healing sweep in
+`writer.Cleanup`, the uploader's rescan) works on `default.*` *files* in the
+spool root and skips directories, so a chunk in `quarantine/` is never
+re-linked, re-queued or re-counted. It simply stays on disk until an operator
+deletes it or moves it back into `data.path` to retry it (with the same name it
+will be quarantined again after 3 attempts).
+
+Nothing bounds or garbage-collects `quarantine/`, so alert on the `quarantined`
+counter or on the directory growing. `quarantine` is therefore a reserved
+directory name inside `data.path`: an upload table literally named `quarantine`
+collides with it.
+
+Quarantine is decided per upload destination but acts on the shared chunk file:
+when one destination gives up on a chunk, every destination loses it, including
+one that would have parsed it fine (the losing destination logs `unparseable
+spool chunk already quarantined by another destination, not retried` and each
+counts its own `quarantined`). The `_` markers of destinations that already
+uploaded the chunk linger until the sweep removes them as broken links.
+
+### The truncation that cannot be detected
+
+A chunk whose finalization failed (ENOSPC/EDQUOT on the last flush, a full disk)
+is still published: whatever reached the disk is kept so the records it did get
+are not lost. When the cut lands *in the middle* of a record the points uploader
+detects it, fails the upload and eventually quarantines the chunk as described
+above. (The series, tree, index and tagged uploaders instead treat a read error
+as the end of the file: they stop at that record, upload the shorter file and
+report nothing, so their truncated chunks are not quarantined.) When the cut
+lands exactly between two records the chunk parses as a shorter but perfectly
+valid file and no uploader can tell. The only signal of such a loss is the
+writer side, which knows the flush failed: the `writeErrors` metric and the
+`chunk write failed` log line.
