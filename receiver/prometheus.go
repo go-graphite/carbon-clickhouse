@@ -2,7 +2,8 @@ package receiver
 
 import (
 	"context"
-	"io/ioutil"
+	"errors"
+	"fmt"
 	"math"
 	"net"
 	"net/http"
@@ -43,6 +44,11 @@ func (rcv *PrometheusRemoteWrite) unpackFast(ctx context.Context, bufBody []byte
 	var value float64
 	var timestamp int64
 
+	// spoolBytes is what this request has written into the spool so far:
+	// every sample rewrites its series' whole key, so the request-wide
+	// product is bounded here, not per series.
+	spoolBytes := 0
+
 TimeSeriesLoop:
 	for len(b) > 0 {
 		if b[0] != 0x0a { // repeated prometheus.TimeSeries timeseries = 1;
@@ -56,11 +62,20 @@ TimeSeriesLoop:
 			break TimeSeriesLoop
 		}
 
-		if metric, samplesOffset, err = metricBuffer.timeSeries(ts); err != nil {
+		if metric, samplesOffset, err = metricBuffer.timeSeries(ctx, ts); err != nil {
 			break TimeSeriesLoop
 		}
 
 		ts = ts[samplesOffset:]
+		var seriesSamples int
+		// the charge mirrors WriteGraphitePointTagged: the whole key
+		// (name + every label) plus separators and fixed columns is
+		// written per sample, so the budget must track all of it, not
+		// just the name
+		seriesSpoolBytes := len(metric) - 1 + promSpoolPointOverhead
+		for i := range metric {
+			seriesSpoolBytes += len(metric[i])
+		}
 	SamplesLoop:
 		for len(ts) > 0 {
 			if ts[0] != 0x12 { // repeated Sample samples = 2;
@@ -72,6 +87,21 @@ TimeSeriesLoop:
 
 			if sample, ts, err = pb.Bytes(ts[1:]); err != nil {
 				break TimeSeriesLoop
+			}
+
+			// Counted before the NaN skip: a NaN sample is decoded work too,
+			// and counting it stops a NaN-only series from walking the whole
+			// body. Past the cap the series is refused with 400, like the
+			// label budget, rather than parsed.
+			seriesSamples++
+			if seriesSamples > maxPromSamplesPerSeries {
+				return fmt.Errorf("%w: %d samples in one time series, limit %d",
+					errSampleBudget, seriesSamples, maxPromSamplesPerSeries)
+			}
+			spoolBytes += seriesSpoolBytes
+			if spoolBytes > maxPromSpoolBytesPerRequest {
+				return fmt.Errorf("%w: %d bytes of spool for one request, limit %d",
+					errSpoolBudget, spoolBytes, maxPromSpoolBytesPerRequest)
 			}
 
 			timestamp = 0
@@ -133,6 +163,7 @@ func (rcv *PrometheusRemoteWrite) unpackDefault(ctx context.Context, bufBody []b
 	}
 
 	series := req.GetTimeseries()
+	spoolBytes := 0
 	for i := 0; i < len(series); i++ {
 		metric, err := tags.Prometheus(series[i].GetLabels())
 
@@ -141,6 +172,7 @@ func (rcv *PrometheusRemoteWrite) unpackDefault(ctx context.Context, bufBody []b
 		}
 
 		samples := series[i].GetSamples()
+		seriesSpoolBytes := len(metric) + promSpoolPointOverhead
 
 		for j := 0; j < len(samples); j++ {
 			if samples[j] == nil {
@@ -148,6 +180,11 @@ func (rcv *PrometheusRemoteWrite) unpackDefault(ctx context.Context, bufBody []b
 			}
 			if math.IsNaN(samples[j].Value) {
 				continue
+			}
+			spoolBytes += seriesSpoolBytes
+			if spoolBytes > maxPromSpoolBytesPerRequest {
+				return fmt.Errorf("%w: %d bytes of spool for one request, limit %d",
+					errSpoolBudget, spoolBytes, maxPromSpoolBytesPerRequest)
 			}
 			if rcv.isDropString(metric, writer.Now(), uint32(samples[j].Timestamp/1000), samples[j].Value) {
 				continue
@@ -171,9 +208,32 @@ func (rcv *PrometheusRemoteWrite) unpackDefault(ctx context.Context, bufBody []b
 }
 
 func (rcv *PrometheusRemoteWrite) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	compressed, err := ioutil.ReadAll(r.Body)
+	// Take an in-flight slot before reading anything: the number of requests
+	// pinning a write buffer and a decoded body is bounded by the gate, not by
+	// the number of open connections.
+	if !rcv.acquireInflight() {
+		rcv.rejectOverloaded(w)
+		return
+	}
+	defer rcv.releaseInflight()
+
+	compressed, bodyStatus, err := readLimitedBody(w, r)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		http.Error(w, err.Error(), bodyStatus)
+		return
+	}
+
+	// Check the claimed decoded length before allocating: a small body can
+	// declare a decompression bomb far above maxSnappyDecodedSize, and snappy
+	// allocates the declared length before it can reject the payload as
+	// corrupt, so the check also keeps maxSnappyDecodedOverhead free.
+	decodedLen, err := snappy.DecodedLen(compressed)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if !snappyDecodedLenAllowed(int64(decodedLen), int64(len(compressed))) {
+		http.Error(w, "snappy decoded block is too large", http.StatusRequestEntityTooLarge)
 		return
 	}
 
@@ -185,6 +245,12 @@ func (rcv *PrometheusRemoteWrite) ServeHTTP(w http.ResponseWriter, r *http.Reque
 
 	err = rcv.unpackFast(r.Context(), reqBuf)
 	if err != nil {
+		if errors.Is(err, errLabelBudget) || errors.Is(err, errSampleBudget) || errors.Is(err, errSpoolBudget) {
+			// one series carries more labels, or more samples, than it
+			// may, or the request's samples would write more spool bytes
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
@@ -199,7 +265,7 @@ func (rcv *PrometheusRemoteWrite) Addr() net.Addr {
 }
 
 func (rcv *PrometheusRemoteWrite) Stat(send func(metric string, value float64)) {
-	rcv.SendStat(send, "samplesReceived", "errors", "futureDropped", "pastDropped", "tooLongDropped", "blacklistRegexDropped")
+	rcv.SendStat(send, "samplesReceived", "errors", "futureDropped", "pastDropped", "tooLongDropped", "blacklistRegexDropped", "rejected")
 }
 
 // Listen bind port. Receive messages and send to out channel
@@ -225,6 +291,10 @@ func (rcv *PrometheusRemoteWrite) Listen(addr *net.TCPAddr) error {
 
 		rcv.Go(func(ctx context.Context) {
 			if err := s.Serve(tcpListener); err != nil {
+				if ctx.Err() != nil {
+					// shutting down: the listener was closed on purpose
+					return
+				}
 				rcv.logger.Fatal("failed to serve", zap.Error(err))
 			}
 

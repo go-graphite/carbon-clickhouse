@@ -3,7 +3,6 @@ package receiver
 import (
 	"bytes"
 	"context"
-	"io/ioutil"
 	"math"
 	"net"
 	"net/http"
@@ -139,9 +138,18 @@ metricsLoop:
 }
 
 func (rcv *TelegrafHttpJson) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	body, err := ioutil.ReadAll(r.Body)
+	// Take an in-flight slot before reading anything: the number of requests
+	// pinning a write buffer and a decoded JSON document is bounded by the
+	// gate, not by the number of open connections.
+	if !rcv.acquireInflight() {
+		rcv.rejectOverloaded(w)
+		return
+	}
+	defer rcv.releaseInflight()
+
+	body, bodyStatus, err := readLimitedBody(w, r)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		http.Error(w, err.Error(), bodyStatus)
 		return
 	}
 	if err = rcv.process(r.Context(), body); err != nil {
@@ -158,7 +166,7 @@ func (rcv *TelegrafHttpJson) Addr() net.Addr {
 }
 
 func (rcv *TelegrafHttpJson) Stat(send func(metric string, value float64)) {
-	rcv.SendStat(send, "samplesReceived", "errors", "futureDropped", "pastDropped", "tooLongDropped", "blacklistRegexDropped")
+	rcv.SendStat(send, "samplesReceived", "errors", "futureDropped", "pastDropped", "tooLongDropped", "blacklistRegexDropped", "rejected")
 }
 
 // Listen bind port. Receive messages and send to out channel
@@ -184,6 +192,10 @@ func (rcv *TelegrafHttpJson) Listen(addr *net.TCPAddr) error {
 
 		rcv.Go(func(ctx context.Context) {
 			if err := s.Serve(tcpListener); err != nil {
+				if ctx.Err() != nil {
+					// shutting down: the listener was closed on purpose
+					return
+				}
 				rcv.logger.Fatal("failed to serve", zap.Error(err))
 			}
 

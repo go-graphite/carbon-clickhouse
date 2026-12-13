@@ -237,6 +237,17 @@ enabled = false
 drop-future = "0s"
 drop-past = "0s"
 drop-longer-than = 0
+# how many requests this listener serves at once, before answering 503 and
+# Retry-After; each in-flight request pins a write buffer and a decoded body
+# (at the request limits below, up to about 136 MiB: a 64 MiB body, a 63 MiB
+# decoded payload, 8 MiB of escape cache and a 512 KiB write buffer). A
+# request takes its slot before its body is read, so the number of body and
+# decode buffers alive at once is bounded by this setting rather than by the
+# number of open connections; the price is that a client that sends headers
+# and then stalls holds its slot until the fixed 10 s server read timeout
+# ends, so that many such clients can keep other requests at 503 meanwhile
+# (0 or unset = 16)
+max-in-flight-requests = 16
 
 [telegraf_http_json]
 listen = ":2007"
@@ -246,6 +257,9 @@ drop-past = "0s"
 drop-longer-than = 0
 # the character to join telegraf metric and field (default is "_" for historical reason and Prometheus compatibility)
 concat = "."
+# how many requests this listener serves at once, before answering 503 and
+# Retry-After (0 or unset = 16)
+max-in-flight-requests = 16
 
 # Golang pprof + some extra locations
 #
@@ -273,3 +287,36 @@ enabled = false
 #     "* host.measurement* template_match=none",
 # ] 
 ```
+
+## Request limits
+
+The HTTP listeners bound what one request may cost before it is parsed, so a
+single oversized or hostile request is answered with a status instead of being
+expanded in memory:
+
+| Limit | Default | Answer when exceeded |
+| --- | --- | --- |
+| Request body (prometheus remote-write, telegraf HTTP JSON) | 64 MiB | `413` |
+| Snappy decoded payload (prometheus remote-write) | 63 MiB (64 MiB minus 1 MiB decode headroom), and at most 32x the compressed body plus 1 MiB | `413` |
+| Labels per time series (prometheus remote-write) | 256 | `400` |
+| Label bytes per time series, after percent-escaping (prometheus remote-write) | 64 KiB | `400` |
+| Samples per time series (prometheus remote-write) | 2,000 | `400` |
+| Spool bytes per request (prometheus remote-write) | 2 GiB | `400` |
+
+The defaults are fixed values, not configuration options. A real Prometheus
+remote-write batch stays far below them: a series carries a few dozen labels
+at most, and a batch of a few thousand samples is megabytes decoded. A series
+over a label or sample budget comes from a misconfigured (or non-Prometheus)
+client; the 2,000 sample limit is remote-write's default `max_samples_per_send`,
+i.e. what a real client sends per series per request. The spool limit is the
+request-wide product of the per-series ones (every sample rewrites its series'
+whole key), so it tracks what the request actually writes: a legitimate dense
+64 MiB body spools between ~1x and ~17x its decoded bytes depending on key
+size (measured up to ~1.1 GiB with 260-byte keys), which the 2 GiB bound covers
+with margin; the envelope edge is around ~560-byte keys, past which a full
+64 MiB body of dense series is refused by policy. A body of series sitting at
+every per-series cap would otherwise spool ~137 GiB. The `400` body names the
+budget that was hit. Note that a budget error late in a
+multi-series body answers `400` while the series whose buffers already flushed
+stay spooled — whatever is still in the current 512 KiB write buffer is
+dropped, and Prometheus does not retry `4xx`, so the remainder is lost.
