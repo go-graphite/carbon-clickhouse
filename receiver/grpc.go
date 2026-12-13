@@ -43,6 +43,11 @@ type GRPC struct {
 	Base
 	listener             *net.TCPListener
 	maxConcurrentStreams uint32
+
+	// onDispose is a test hook: doStore calls it with the error after it has
+	// failed and released a write buffer on a cancelled-context early return.
+	// Production never sets it (writer.failWrites is the same pattern).
+	onDispose func(err error)
 }
 
 // Init applies the generic receiver options to the embedded Base, then the
@@ -191,13 +196,10 @@ func (g *GRPC) doStore(requestCtx context.Context, in *pb.Payload, confirmRequir
 
 			if wb == nil || !wb.CanWriteGraphitePoint(len(m.Metric)) {
 				if wb != nil {
-					select {
-					case g.writeChan <- wb:
-						// pass
-					case <-receverCtx.Done():
-						return errors.New("receiver stopped")
-					case <-requestCtx.Done():
-						return errors.New("request canceled")
+					if err := g.handOff(wb, receverCtx, requestCtx); err != nil {
+						// The hand-off was abandoned: the buffer is still ours.
+						g.disposeBuffer(wb, err)
+						return err
 					}
 				}
 
@@ -219,13 +221,10 @@ func (g *GRPC) doStore(requestCtx context.Context, in *pb.Payload, confirmRequir
 		return nil
 	}
 
-	select {
-	case g.writeChan <- wb:
-		// pass
-	case <-receverCtx.Done():
-		return errors.New("receiver stopped")
-	case <-requestCtx.Done():
-		return errors.New("request canceled")
+	if err := g.handOff(wb, receverCtx, requestCtx); err != nil {
+		// Same as above: the abandoned hand-off leaves the buffer ours.
+		g.disposeBuffer(wb, err)
+		return err
 	}
 
 	if confirmRequired {
@@ -239,6 +238,41 @@ func (g *GRPC) doStore(requestCtx context.Context, in *pb.Payload, confirmRequir
 	}
 
 	return nil
+}
+
+// handOff queues a write buffer on writeChan, or gives up when the receiver or
+// the request goes away first: passing the buffer on is what transfers its
+// confirm to the writer. A non-nil error means writeChan never took it, so the
+// caller still owns it and must dispose of it (disposeBuffer).
+func (g *GRPC) handOff(wb *RowBinary.WriteBuffer, receverCtx, requestCtx context.Context) error {
+	select {
+	case g.writeChan <- wb:
+		return nil
+	case <-receverCtx.Done():
+		return errors.New("receiver stopped")
+	case <-requestCtx.Done():
+		return errors.New("request canceled")
+	}
+}
+
+// disposeBuffer fails a write buffer that still owes a confirmation and then
+// returns it to the pool. Every doStore exit path that owns a checked-out
+// buffer must go through here: a buffer dropped without Fail keeps the
+// wg.Add(1) it took at checkout - the Add-without-confirm shape of the audited
+// StoreSync hang - and a buffer dropped without Release loses its pooled
+// half-megabyte to the collector. Fail must run before Release: a released
+// buffer is immediately reusable, and a concurrent checkout resets it - the
+// next Get nils the WaitGroup and the confirm channel - so a Fail after
+// Release would nil-panic or fail another request's confirmation.
+func (g *GRPC) disposeBuffer(wb *RowBinary.WriteBuffer, err error) {
+	if wb.ConfirmRequired() {
+		wb.Fail(err)
+	}
+	wb.Release()
+
+	if g.onDispose != nil {
+		g.onDispose(err)
+	}
 }
 
 func (g *GRPC) Store(ctx context.Context, in *pb.Payload) (*empty.Empty, error) {

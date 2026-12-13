@@ -2,6 +2,7 @@ package receiver
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"runtime"
@@ -114,6 +115,231 @@ func TestStoreSyncAllDropped(t *testing.T) {
 	if n := atomic.LoadInt64(&received); n != 0 {
 		t.Fatalf("buffers queued on writeChan: got %d, want 0", n)
 	}
+}
+
+// parkedGRPC returns a started GRPC whose writeChan is unbuffered and never
+// read, so a handler that reaches the hand-off parks there holding its
+// write buffer, and whose receverCtx is ctx, so the test decides when the
+// receiver stops. Both cancelled-context early returns of doStore are reached
+// this way without a race: the hand-off cannot succeed and the ctx is already
+// done when the select runs.
+func parkedGRPC(t *testing.T, ctx context.Context) (*GRPC, chan *RowBinary.WriteBuffer) {
+	t.Helper()
+
+	writeChan := make(chan *RowBinary.WriteBuffer) // unbuffered, as carbon.App builds it
+
+	g := &GRPC{}
+	g.Init(zap.NewNop(), tags.DisabledTagConfig(), WriteChan(writeChan), DropFuture(60))
+	if err := g.StartFunc(func() error { return nil }); err != nil {
+		t.Fatalf("start grpc receiver: %v", err)
+	}
+	g.WithCtx = func(callable func(context.Context)) { callable(ctx) }
+	t.Cleanup(g.Stop)
+
+	return g, writeChan
+}
+
+func pointsPayload(name string, points int, timestamp uint32) *pb.Payload {
+	pts := make([]*pb.Point, points)
+	for i := range pts {
+		pts[i] = &pb.Point{Timestamp: timestamp, Value: 1}
+	}
+	return &pb.Payload{Metrics: []*pb.Metric{{Metric: name, Points: pts}}}
+}
+
+// storeSyncWithin runs StoreSync in the background with ctx and returns its
+// error, so a regression that blocks the handler fails the test instead of
+// hanging it.
+func storeSyncWithin(t *testing.T, g *GRPC, ctx context.Context, in *pb.Payload, d time.Duration) error {
+	t.Helper()
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := g.StoreSync(ctx, in)
+		done <- err
+	}()
+
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(d):
+		t.Fatalf("StoreSync did not return within %s", d)
+		return nil
+	}
+}
+
+// requireDisposedOnce asserts the buffer in hand was disposed of - failed and
+// released - exactly once, with err, and never handed to the writer.
+func requireDisposedOnce(t *testing.T, disposed chan error, writeChan chan *RowBinary.WriteBuffer, err error, want string) {
+	t.Helper()
+
+	if err == nil {
+		t.Fatalf("StoreSync returned no error, want %q", want)
+	}
+	if err.Error() != want {
+		t.Fatalf("StoreSync error: got %q, want %q", err.Error(), want)
+	}
+
+	select {
+	case got := <-disposed:
+		if !errors.Is(got, err) {
+			t.Fatalf("disposed with %v, want the handler error %v", got, err)
+		}
+	default:
+		t.Fatal("the checked-out write buffer was dropped without Fail+Release: " +
+			"its confirm count and its pooled 512 KiB are abandoned")
+	}
+
+	select {
+	case got := <-disposed:
+		t.Fatalf("buffer disposed twice (second error %v)", got)
+	default:
+	}
+
+	select {
+	case b := <-writeChan:
+		t.Fatalf("buffer %p was handed to the writer, want it disposed", b)
+	default:
+	}
+}
+
+// TestStoreSyncCancelledContextDisposesBuffer pins that both cancelled-context
+// early returns of doStore dispose of the write buffer in hand instead of
+// dropping it. Each of them returns while holding a buffer checked out with a
+// pending wg.Add(1): dropping it abandons the confirmation and loses the
+// pooled 512 KiB buffer to the collector - the Add-without-confirm shape the
+// StoreSync hang was audited for. StoreSync must still return at once, as on
+// the Task 4 disposal path.
+func TestStoreSyncCancelledContextDisposesBuffer(t *testing.T) {
+	now := uint32(time.Now().Unix())
+
+	t.Run("receiver stopped at the hand-off", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel() // the receiver is already down when the handler reaches the hand-off
+
+		g, writeChan := parkedGRPC(t, ctx)
+		disposed := make(chan error, 4)
+		g.onDispose = func(err error) { disposed <- err }
+
+		err := storeSyncWithin(t, g, context.Background(), pointsPayload("cancel.receiver.value", 1, now), 5*time.Second)
+		requireDisposedOnce(t, disposed, writeChan, err, "receiver stopped")
+	})
+
+	t.Run("request canceled at the hand-off", func(t *testing.T) {
+		g, writeChan := parkedGRPC(t, context.Background())
+		disposed := make(chan error, 4)
+		g.onDispose = func(err error) { disposed <- err }
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		err := storeSyncWithin(t, g, ctx, pointsPayload("cancel.request.value", 1, now), 5*time.Second)
+		requireDisposedOnce(t, disposed, writeChan, err, "request canceled")
+	})
+
+	// The one accounting path a double-Done or abandoned Add could hide:
+	// the first buffer is handed off and confirmed by the writer, the second
+	// hand-off is cancelled and disposed. The Adds and Dones then balance
+	// across two different owners; StoreSync must still return.
+	t.Run("first buffer confirmed, second cancelled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+
+		g, writeChan := parkedGRPC(t, ctx)
+		disposed := make(chan error, 4)
+		g.onDispose = func(err error) { disposed <- err }
+
+		// the writer takes exactly one buffer, confirms it, and stops;
+		// the receiver goes down once that first buffer was taken, so the
+		// second hand-off lands in the Done arm
+		go func() {
+			b := <-writeChan
+			b.Confirm() // the writer's role for the first buffer
+			cancel()
+		}()
+
+		// enough points to overflow the first buffer and park on the second
+		err := storeSyncWithin(t, g, context.Background(), pointsPayload("cancel.mixed.value", 30000, now), 5*time.Second)
+
+		if err == nil || err.Error() != "receiver stopped" {
+			t.Fatalf("StoreSync error: got %v, want %q", err, "receiver stopped")
+		}
+		select {
+		case got := <-disposed:
+			if !errors.Is(got, err) {
+				t.Fatalf("disposed with %v, want the handler error %v", got, err)
+			}
+		default:
+			t.Fatal("the second buffer was dropped without Fail+Release")
+		}
+		select {
+		case got := <-disposed:
+			t.Fatalf("buffer disposed twice (second error %v)", got)
+		default:
+		}
+		select {
+		case b := <-writeChan:
+			t.Fatalf("buffer %p reached the writer after the cancellation", b)
+		default:
+		}
+	})
+
+	t.Run("receiver stopped mid-store", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		g, writeChan := parkedGRPC(t, ctx)
+		disposed := make(chan error, 4)
+		g.onDispose = func(err error) { disposed <- err }
+
+		// Enough points to overflow the 512 KiB buffer, so the handler parks in
+		// the in-loop hand-off with the full buffer in hand.
+		err := storeSyncWithin(t, g, context.Background(), pointsPayload("cancel.midstore.value", 30000, now), 5*time.Second)
+		requireDisposedOnce(t, disposed, writeChan, err, "receiver stopped")
+	})
+}
+
+// TestDisposeBufferFailsConfirm pins the disposal itself: a buffer that still
+// owes a confirmation releases its count and reports the error, a plain buffer
+// is released without touching an absent WaitGroup.
+func TestDisposeBufferFailsConfirm(t *testing.T) {
+	g := &GRPC{}
+	ctxErr := errors.New("request canceled")
+
+	t.Run("confirm required", func(t *testing.T) {
+		var wg sync.WaitGroup
+		errChan := make(chan error, 1)
+		wb := RowBinary.GetWriterBufferWithConfirm(&wg, errChan)
+		wb.Write([]byte("a.b"))
+
+		g.disposeBuffer(wb, ctxErr)
+
+		waited := make(chan struct{})
+		go func() {
+			wg.Wait()
+			close(waited)
+		}()
+		select {
+		case <-waited:
+		case <-time.After(5 * time.Second):
+			t.Fatal("confirm count was not released: wg.Wait still blocks")
+		}
+
+		select {
+		case got := <-errChan:
+			if !errors.Is(got, ctxErr) {
+				t.Fatalf("failed with %v, want %v", got, ctxErr)
+			}
+		default:
+			t.Fatal("the buffer was not failed with the cancellation error")
+		}
+	})
+
+	t.Run("no confirm required", func(t *testing.T) {
+		wb := RowBinary.GetWriteBuffer()
+		wb.Write([]byte("a.b"))
+
+		g.disposeBuffer(wb, ctxErr) // must not panic on a nil WaitGroup
+	})
 }
 
 // doStoreGoroutines counts the request handlers currently inside doStore: they

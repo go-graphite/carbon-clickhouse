@@ -289,6 +289,18 @@ func (w *Writer) worker(ctx context.Context) {
 		case <-tickerC:
 			rotateCheck()
 		case <-ctx.Done():
+			// Load-bearing: this exit must not strand a confirm-required
+			// buffer. writeChan is created unbuffered (carbon.App), so a
+			// buffer is never queued here - its sender is parked in the
+			// hand-off until this loop takes it - and carbon.App.stopAll
+			// cancels every receiver context before it stops the writer, so
+			// a parked handler's Done arm is already ready: it fails and
+			// releases its buffer instead of parking on a channel this loop
+			// is about to abandon. A buffered writeChan, or a shutdown that
+			// stopped the writer first, would break that: a buffer dropped
+			// here is never confirmed and a StoreSync caller blocks in
+			// wg.Wait forever. If either changes, drain inputChan here with
+			// Fail+Release instead of returning.
 			return
 		default: // outBuf flush if nothing received
 			outBuf.Flush()
@@ -305,6 +317,8 @@ func (w *Writer) worker(ctx context.Context) {
 			case <-tickerC:
 				rotateCheck()
 			case <-ctx.Done():
+				// Same contract as the outer exit above: nothing can be
+				// queued behind us on an unbuffered writeChan.
 				return
 			}
 		}
