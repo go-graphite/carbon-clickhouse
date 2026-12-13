@@ -3,6 +3,7 @@ package receiver
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"net"
 	"net/http"
@@ -47,6 +48,11 @@ func (rcv *PrometheusRemoteWrite) unpackFast(ctx context.Context, bufBody []byte
 	var value float64
 	var timestamp int64
 
+	// spoolBytes is what this request has written into the spool so far:
+	// every sample rewrites its series' whole key, so the request-wide
+	// product is bounded here, not per series.
+	spoolBytes := 0
+
 TimeSeriesLoop:
 	for len(b) > 0 {
 		if b[0] != 0x0a { // repeated prometheus.TimeSeries timeseries = 1;
@@ -65,6 +71,8 @@ TimeSeriesLoop:
 		}
 
 		ts = ts[samplesOffset:]
+		var seriesSamples int
+		seriesSpoolBytes := len(metric[0]) + promSpoolPointOverhead
 	SamplesLoop:
 		for len(ts) > 0 {
 			if ts[0] != 0x12 { // repeated Sample samples = 2;
@@ -76,6 +84,21 @@ TimeSeriesLoop:
 
 			if sample, ts, err = pb.Bytes(ts[1:]); err != nil {
 				break TimeSeriesLoop
+			}
+
+			// Counted before the NaN skip: a NaN sample is decoded work too,
+			// and counting it stops a NaN-only series from walking the whole
+			// body. Past the cap the series is refused with 400, like the
+			// label budget, rather than parsed.
+			seriesSamples++
+			if seriesSamples > maxPromSamplesPerSeries {
+				return fmt.Errorf("%w: %d samples in one time series, limit %d",
+					errSampleBudget, seriesSamples, maxPromSamplesPerSeries)
+			}
+			spoolBytes += seriesSpoolBytes
+			if spoolBytes > maxPromSpoolBytesPerRequest {
+				return fmt.Errorf("%w: %d bytes of spool for one request, limit %d",
+					errSpoolBudget, spoolBytes, maxPromSpoolBytesPerRequest)
 			}
 
 			timestamp = 0
@@ -137,6 +160,7 @@ func (rcv *PrometheusRemoteWrite) unpackDefault(ctx context.Context, bufBody []b
 	}
 
 	series := req.GetTimeseries()
+	spoolBytes := 0
 	for i := 0; i < len(series); i++ {
 		metric, err := tags.Prometheus(series[i].GetLabels())
 
@@ -145,6 +169,7 @@ func (rcv *PrometheusRemoteWrite) unpackDefault(ctx context.Context, bufBody []b
 		}
 
 		samples := series[i].GetSamples()
+		seriesSpoolBytes := len(metric) + promSpoolPointOverhead
 
 		for j := 0; j < len(samples); j++ {
 			if samples[j] == nil {
@@ -152,6 +177,11 @@ func (rcv *PrometheusRemoteWrite) unpackDefault(ctx context.Context, bufBody []b
 			}
 			if math.IsNaN(samples[j].Value) {
 				continue
+			}
+			spoolBytes += seriesSpoolBytes
+			if spoolBytes > maxPromSpoolBytesPerRequest {
+				return fmt.Errorf("%w: %d bytes of spool for one request, limit %d",
+					errSpoolBudget, spoolBytes, maxPromSpoolBytesPerRequest)
 			}
 			if rcv.isDropString(metric, writer.Now(), uint32(samples[j].Timestamp/1000), samples[j].Value) {
 				continue
@@ -213,8 +243,9 @@ func (rcv *PrometheusRemoteWrite) ServeHTTP(w http.ResponseWriter, r *http.Reque
 
 	err = rcv.unpackFast(r.Context(), reqBuf)
 	if err != nil {
-		if errors.Is(err, errLabelBudget) {
-			// the client declared more labels than one series may carry
+		if errors.Is(err, errLabelBudget) || errors.Is(err, errSampleBudget) || errors.Is(err, errSpoolBudget) {
+			// one series carries more labels, or more samples, than it
+			// may, or the request's samples would write more spool bytes
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}

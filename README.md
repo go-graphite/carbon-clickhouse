@@ -352,15 +352,21 @@ expanded in memory:
 | Snappy decoded payload (prometheus remote-write) | 64 MiB | `413` |
 | Labels per time series (prometheus remote-write) | 256 | `400` |
 | Label bytes per time series, after percent-escaping (prometheus remote-write) | 64 KiB | `400` |
+| Samples per time series (prometheus remote-write) | 2,000 | `400` |
+| Spool bytes per request (prometheus remote-write) | 512 MiB | `400` |
 
 The defaults are fixed values, not configuration options. A real Prometheus
 remote-write batch stays far below them: a series carries a few dozen labels
 at most, and a batch of a few thousand samples is megabytes decoded. A series
-over a label budget comes from a misconfigured (or non-Prometheus) client; the
-`400` body names the budget that was hit. Note that a budget error late in a
-multi-series body answers `400` while the series already accepted before it
-stay spooled — Prometheus does not retry `4xx`, so the prefix is kept and the
-remainder is dropped.
+over a label or sample budget comes from a misconfigured (or non-Prometheus)
+client; the 2,000 sample limit is remote-write's default `max_samples_per_send`,
+i.e. what a real client sends per series per request. The spool limit is the
+request-wide product of the per-series ones (every sample rewrites its series'
+whole key), sized so a legitimate dense batch stays far below it; the `400`
+body names the budget that was hit. Note that a budget error late in a
+multi-series body answers `400` while the series whose buffers already flushed
+stay spooled — whatever is still in the current 512 KiB write buffer is
+dropped, and Prometheus does not retry `4xx`, so the remainder is lost.
 
 ## Insert batching and deduplication
 
