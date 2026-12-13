@@ -1,7 +1,6 @@
 package receiver
 
 import (
-	"encoding/binary"
 	"fmt"
 	"io"
 	"net"
@@ -37,7 +36,6 @@ func (rcv *Pickle) Stat(send func(metric string, value float64)) {
 }
 
 func (rcv *Pickle) HandleConnection(conn net.Conn) {
-	framedConn, _ := framing.NewConn(conn, byte(4), binary.BigEndian)
 	defer func() {
 		if r := recover(); r != nil {
 			rcv.logger.Error("panic recovered", zap.String("traceback", fmt.Sprint(r)))
@@ -62,11 +60,9 @@ func (rcv *Pickle) HandleConnection(conn net.Conn) {
 		}
 	})
 
-	framedConn.MaxFrameSize = uint(maxPickleMessageSize)
-
 	for {
 		conn.SetReadDeadline(time.Now().Add(2 * time.Minute))
-		data, err := framedConn.ReadFrame()
+		data, err := readPickleFrame(conn, maxPickleMessageSize)
 		if err == framing.ErrPrefixLength {
 			atomic.AddUint64(&rcv.stat.errors, 1)
 			rcv.logger.Warn("bad message size")
