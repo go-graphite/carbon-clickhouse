@@ -45,7 +45,7 @@ type CertificatePair struct {
 
 // ParseClientTLSConfig parses TLSConfig as it should be used for HTTPS client mTLS and returns &tls.Config, list of
 // warnings or error if parsing has failed.
-// At this moment warnings are only about insecure ciphers
+// Warnings cover insecure cipher suites and InsecureSkipVerify
 func ParseClientTLSConfig(config *TLS) (*tls.Config, []string, error) {
 	if len(config.Certificates) == 0 {
 		return nil, nil, fmt.Errorf("no tls certificates provided")
@@ -155,30 +155,44 @@ func ParseClientAuthType(clientAuth string) (tls.ClientAuthType, error) {
 	}
 }
 
-// CipherSuitesToUint16 for a given list of ciphers returns list of corresponding ids, list of insecure ciphers
-// if cipher is unknown, it will return an error
+// CipherSuitesToUint16 for a given list of ciphers returns list of corresponding ids and a list of warnings.
+// Both secure and insecure (tls.InsecureCipherSuites) suites are accepted; if any insecure suite is configured,
+// a single warning naming exactly those suites is returned.
+// If a cipher is unknown, it will return an error listing the supported (secure) suites.
 func CipherSuitesToUint16(ciphers []string) ([]uint16, []string, error) {
-	res := make([]uint16, 0)
+	res := make([]uint16, 0, len(ciphers))
 	insecureCiphers := make([]string, 0)
-	cipherList := tls.CipherSuites()
 
-	cipherNames := make([]string, 0, len(cipherList))
-	cipherSuites := make(map[string]uint16)
+	secureList := tls.CipherSuites()
+	insecureList := tls.InsecureCipherSuites()
 
-	for _, cipher := range cipherList {
+	cipherNames := make([]string, 0, len(secureList))
+	cipherSuites := make(map[string]uint16, len(secureList)+len(insecureList))
+	insecureNames := make(map[string]struct{}, len(insecureList))
+
+	for _, cipher := range secureList {
 		cipherSuites[cipher.Name] = cipher.ID
-		if cipher.Insecure {
-			insecureCiphers = append(insecureCiphers, cipher.Name)
-		}
+		cipherNames = append(cipherNames, cipher.Name)
+	}
+	for _, cipher := range insecureList {
+		cipherSuites[cipher.Name] = cipher.ID
+		insecureNames[cipher.Name] = struct{}{}
 	}
 
 	for _, c := range ciphers {
-		if id, ok := cipherSuites[c]; ok {
-			res = append(res, id)
-		} else {
-			return nil, nil, fmt.Errorf("unknown cipher specified: %v, supported ciphers: %+v", c, cipherNames)
+		id, ok := cipherSuites[c]
+		if !ok {
+			return nil, nil, fmt.Errorf("unknown cipher specified: %v, supported ciphers: %+v (insecure suites from tls.InsecureCipherSuites() are also accepted, with a warning)", c, cipherNames)
+		}
+		res = append(res, id)
+		if _, insecure := insecureNames[c]; insecure {
+			insecureCiphers = append(insecureCiphers, c)
 		}
 	}
 
-	return res, insecureCiphers, nil
+	var warns []string
+	if len(insecureCiphers) > 0 {
+		warns = []string{fmt.Sprintf("insecure cipher suites configured: %s; not recommended in production", strings.Join(insecureCiphers, ", "))}
+	}
+	return res, warns, nil
 }
