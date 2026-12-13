@@ -12,6 +12,7 @@ import (
 	rb "github.com/lomik/carbon-clickhouse/helper/RowBinary"
 	"github.com/lomik/carbon-clickhouse/helper/config"
 	"github.com/lomik/carbon-clickhouse/helper/tags"
+	"github.com/lomik/carbon-clickhouse/receiver"
 	"github.com/lomik/carbon-clickhouse/uploader"
 	"github.com/lomik/zapwriter"
 )
@@ -73,6 +74,9 @@ type promConfig struct {
 	DropFuture     *config.Duration `toml:"drop-future"`
 	DropPast       *config.Duration `toml:"drop-past"`
 	DropLongerThan uint16           `toml:"drop-longer-than"`
+	// MaxInflightRequests bounds the concurrent HTTP requests one listener
+	// serves at once; 0 means receiver.DefaultMaxInflightRequests.
+	MaxInflightRequests uint32 `toml:"max-in-flight-requests"`
 }
 
 type telegrafHttpJsonConfig struct {
@@ -82,6 +86,9 @@ type telegrafHttpJsonConfig struct {
 	DropPast       *config.Duration `toml:"drop-past"`
 	DropLongerThan uint16           `toml:"drop-longer-than"`
 	Concat         string           `toml:"concat"`
+	// MaxInflightRequests bounds the concurrent HTTP requests one listener
+	// serves at once; 0 means receiver.DefaultMaxInflightRequests.
+	MaxInflightRequests uint32 `toml:"max-in-flight-requests"`
 }
 
 type pprofConfig struct {
@@ -170,19 +177,21 @@ func NewConfig() *Config {
 			DropLongerThan: 0,
 		},
 		Prometheus: promConfig{
-			Listen:         ":2006",
-			Enabled:        false,
-			DropFuture:     &config.Duration{},
-			DropPast:       &config.Duration{},
-			DropLongerThan: 0,
+			Listen:              ":2006",
+			Enabled:             false,
+			DropFuture:          &config.Duration{},
+			DropPast:            &config.Duration{},
+			DropLongerThan:      0,
+			MaxInflightRequests: receiver.DefaultMaxInflightRequests,
 		},
 		TelegrafHttpJson: telegrafHttpJsonConfig{
-			Listen:         ":2007",
-			Enabled:        false,
-			DropFuture:     &config.Duration{},
-			DropPast:       &config.Duration{},
-			DropLongerThan: 0,
-			Concat:         "_",
+			Listen:              ":2007",
+			Enabled:             false,
+			DropFuture:          &config.Duration{},
+			DropPast:            &config.Duration{},
+			DropLongerThan:      0,
+			Concat:              "_",
+			MaxInflightRequests: receiver.DefaultMaxInflightRequests,
 		},
 		Pprof: pprofConfig{
 			Listen:  "localhost:7007",
