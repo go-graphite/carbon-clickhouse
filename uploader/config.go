@@ -6,10 +6,6 @@ import (
 	"net/url"
 	"time"
 
-	"go.uber.org/zap"
-
-	"github.com/lomik/zapwriter"
-
 	"github.com/lomik/carbon-clickhouse/helper/config"
 )
 
@@ -31,6 +27,18 @@ type Config struct {
 	DisableDailyIndex    bool                `toml:"disable-daily-index"`        // do not calculate and upload daily index to ClickHouse
 	hashFunc             func(string) string `toml:"-"`
 	client               *http.Client        `toml:"-"`
+	// insecure options found while parsing tls, kept for the caller to report
+	// once a real logger exists (see TLSWarnings)
+	tlsWarnings []string `toml:"-"`
+}
+
+// TLSWarnings returns the warnings produced while parsing the [tls] section,
+// for example insecure-skip-verify = true. They are not logged here: the config
+// is parsed before zapwriter.ApplyConfig installs the real logger and
+// -check-config never installs one, so logging from Parse() would be lost in a
+// nop sink. The caller reports them after the logger is up.
+func (cfg *Config) TLSWarnings() []string {
+	return cfg.tlsWarnings
 }
 
 func (cfg *Config) Parse() error {
@@ -57,27 +65,27 @@ func (cfg *Config) Parse() error {
 		Timeout: cfg.Timeout.Value(),
 	}
 	if cfg.TLS != nil {
+		p, err := url.Parse(cfg.URL)
+		if err != nil {
+			cfg.client = nil
+			return fmt.Errorf("uploader url %q: %w", cfg.URL, err)
+		}
+		// TLS options cannot have any effect on a plaintext connection, so a
+		// tls block under a non-https url is a configuration error instead of
+		// a warning (the warning went through a logger that is not wired up
+		// yet while the config is parsed, so it was never seen)
+		if p.Scheme != "https" {
+			cfg.client = nil
+			return fmt.Errorf("uploader [tls] section requires an https url, %q scheme is unsupported (url %q)", p.Scheme, cfg.URL)
+		}
 		tlsConfig, warns, err := config.ParseClientTLSConfig(cfg.TLS)
 		if err != nil {
 			return err
 		}
-		p, err := url.Parse(cfg.URL)
-		if err != nil {
-			return err
+		cfg.client.Transport = &http.Transport{
+			TLSClientConfig: tlsConfig,
 		}
-		if p.Scheme == "https" {
-			cfg.client.Transport = &http.Transport{
-				TLSClientConfig: tlsConfig,
-			}
-		} else {
-			warns = append(warns, "TLS configurations is ignored because scheme is not HTTPS")
-		}
-		if len(warns) > 0 {
-			logger := zapwriter.Logger("config")
-			logger.Warn("insecure options detected, while parsing HTTP Client TLS Config for uploader",
-				zap.Strings("warnings", warns),
-			)
-		}
+		cfg.tlsWarnings = warns
 	}
 
 	return nil
