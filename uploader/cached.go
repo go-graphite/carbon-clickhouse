@@ -78,11 +78,20 @@ func (u *cached) upload(ctx context.Context, logger *zap.Logger, filename string
 		)
 		uploadResult <- err
 		if err != nil {
-			pipeReader.CloseWithError(err)
+			// marked, so the parse loop cannot mistake the pipe close for a
+			// parse failure of the file it is streaming (see uploadFailure)
+			pipeReader.CloseWithError(&uploadFailure{err})
 		}
 	})
 
 	n, newSeries, err = u.parser(filename, writer)
+	if err != nil && !isUploadSide(err) {
+		// the spool file is the problem and re-reading it cannot help: name it,
+		// so the worker can tell a chunk that cannot be parsed from a transient
+		// upload failure (see fileParseError). A pipe closed by the INSERT side
+		// is left bare: no file gets the blame for it.
+		err = &fileParseError{file: filename, err: err}
+	}
 	if err == nil {
 		err = writer.Flush()
 	}
