@@ -44,8 +44,8 @@ func (u *Series) parseFile(filename string, out io.Writer) (uint64, map[string]b
 
 LineLoop:
 	for {
-		name, err := reader.ReadRecord()
-		if err != nil { // io.EOF or corrupted file
+		name, ok := u.nextRecord(reader, "series", filename)
+		if !ok {
 			break
 		}
 

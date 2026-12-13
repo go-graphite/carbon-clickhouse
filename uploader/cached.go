@@ -2,8 +2,10 @@ package uploader
 
 import (
 	"bufio"
+
 	"context"
 	"fmt"
+	"github.com/lomik/carbon-clickhouse/helper/RowBinary"
 	"io"
 	"runtime/debug"
 	"sync/atomic"
@@ -58,6 +60,25 @@ func (u *cached) Start() error {
 func (u *cached) Reset() {
 	u.existsCache.Clear()
 	debug.FreeOSMemory()
+}
+
+// nextRecord reads the next record of one spool file and reports whether the
+// caller's loop should go on. A read error other than io.EOF is not dropped
+// silently: the caller deletes the spool file once the batch is done, so every
+// record behind a corrupt one is lost and this line is the only trace of it.
+// The clean end is compared by identity, not errors.Is: the reader formats
+// its own errors with %s, so a wrapped io.EOF here must stay LOUD, not silent.
+func (u *cached) nextRecord(reader *RowBinary.Reader, kind, filename string) ([]byte, bool) {
+	name, err := reader.ReadRecord()
+	if err != nil {
+		if err != io.EOF {
+			u.logger.Warn("spool read",
+				zap.String("type", kind), zap.String("name", filename), zap.Error(err),
+			)
+		}
+		return nil, false
+	}
+	return name, true
 }
 
 func (u *cached) upload(ctx context.Context, logger *zap.Logger, filename string) (uint64, error) {
